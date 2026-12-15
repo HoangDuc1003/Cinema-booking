@@ -26,9 +26,38 @@ jobs:
           cache-dependency-path: server/package-lock.json
       - run: npm ci
       - run: npm run lint
-      # Unit tests use in-memory fakes; the MongoDB integration tests skip unless
-      # ALLOW_INTEGRATION_TESTS=true, so no secrets or services are needed here.
+      # Unit tests use in-memory fakes; the integration tests skip here and run in
+      # the integration job below.
       - run: npm test
+
+  integration:
+    name: Server integration (MongoDB + Redis)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      # The same compose file developers use: MongoDB as a replica set (transactions) and Redis.
+      - run: docker compose up -d --wait mongo redis
+      - run: npm ci
+        working-directory: server
+      # Real database, transactions, unique indexes and Redis locks; only Stripe's HTTP API and Clerk are faked.
+      - run: npm run test:integration
+        working-directory: server
+        env:
+          ALLOW_INTEGRATION_TESTS: 'true'
+          TEST_MONGODB_URI: mongodb://127.0.0.1:27017/nitrocine_test?directConnection=true
+          TEST_REDIS_URL: redis://127.0.0.1:6379
+      # The production image must build and answer its health check.
+      - name: API image starts
+        run: |
+          docker compose up -d --wait --build api
+          curl -fsS http://127.0.0.1:3000/api/health
+      - if: failure()
+        run: docker compose logs --tail 100
 
   client:
     name: Client (lint + test + build)
