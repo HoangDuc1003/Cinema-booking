@@ -1,4 +1,6 @@
 import 'dotenv/config';
+// Vercel's Express preset only accepts an entry file that imports express itself.
+import 'express';
 import { createApp } from '../core/createApp.js';
 
 process.on('unhandledRejection', (reason) => {
