@@ -72,3 +72,12 @@ ALLOW_INTEGRATION_TESTS=true TEST_MONGODB_URI="mongodb://127.0.0.1:27017/nitroci
 CI runs the same commands in the `Server integration` job, then builds the API image and checks `/api/health`.
 
 `api/index.js` must keep its `import 'express'`: Vercel's Express preset refuses an entry file that does not import express.
+
+## Security checks
+
+- `.github/workflows/security.yml` runs on every PR, on `main` and weekly:
+  - CodeQL with the `security-extended` queries; findings appear under Security → Code scanning.
+  - gitleaks on the commits of the push or PR.
+  - `npm audit` for production dependencies of `server` and `client`. It fails only on critical advisories for now.
+- `.github/dependabot.yml` opens weekly PRs for npm (minor and patch grouped per folder) and monthly ones for GitHub Actions and the Docker base image.
+- GitHub secret scanning and push protection are enabled on the repository, so a push that contains a known key type is refused.

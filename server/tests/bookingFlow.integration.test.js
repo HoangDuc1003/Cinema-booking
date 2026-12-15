@@ -295,6 +295,25 @@ describe('booking and payment flow', { skip: !enabled }, () => {
         assert.equal(String(holder.booking), String(next.body.bookingId));
     });
 
+    test('pay-all charges every live booking in one checkout and confirms them together', async () => {
+        refunds.length = 0;
+        const first = await book('user_i', ['I1']);
+        const second = await book('user_i', ['I2', 'I3']);
+
+        const all = await request.post('/api/booking/pay-all').set(as('user_i'));
+        assert.equal(all.status, 200, JSON.stringify(all.body));
+        assert.deepEqual(all.body.bookingIds.map(String).sort(), [first.body.bookingId, second.body.bookingId].map(String).sort());
+        const batchSession = sessionIdOf(all.body.url);
+        assert.equal(sessions.get(sessionIdOf(first.body.url)).status, 'expired');
+        assert.equal(sessions.get(sessionIdOf(second.body.url)).status, 'expired');
+        assert.equal(sessions.get(batchSession).params.line_items[0].price_data.unit_amount, 3000);
+
+        await payCheckout(batchSession);
+        const paid = await models.Booking.find({ user: 'user_i' }).lean();
+        assert.deepEqual(paid.map((booking) => booking.status), ['paid', 'paid']);
+        assert.deepEqual(refunds, []);
+    });
+
     test('one user cannot hold more than five unpaid bookings', async () => {
         for (const seat of ['G1', 'G2', 'G3', 'G4', 'G5']) {
             const res = await book('user_h', [seat]);
