@@ -261,10 +261,9 @@ body {
   transform: translate3d(0, 0, 0);
 }
 
-/* Each grid item is observed on its own, so this runs as the row reaches the
-   viewport rather than once for the whole grid. */
-/* Transform and opacity only: a per-card blur re-ran a filter on every card of
-   a freshly revealed row each frame, off the compositor. */
+/* The grid is observed as a whole, so every card runs this together, once.
+   Transform and opacity only: a per-card blur re-ran a filter on every card
+   each frame, off the compositor. */
 @keyframes catalog-card-enter {
   from {
     opacity: 0;
@@ -278,7 +277,6 @@ body {
 
 .catalog-grid-item.is-entering {
   animation: catalog-card-enter 620ms var(--nitro-ease-out) both;
-  animation-delay: var(--catalog-card-delay, 0ms);
   /* Dropped after the animation settles so the compositor can release the layer. */
   will-change: transform, opacity;
 }
@@ -287,8 +285,8 @@ body {
   will-change: auto;
 }
 
-/* Phones reveal a whole row of cards at once while the finger is still moving,
-   so they get a shorter, smaller rise that settles before the scroll does. */
+/* Phones often reveal the grid while the finger is still moving, so they get a
+   shorter, smaller rise that settles before the scroll does. */
 @keyframes catalog-card-enter-lite {
   from {
     opacity: 0;

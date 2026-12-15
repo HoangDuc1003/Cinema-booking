@@ -185,7 +185,6 @@ const FeatureSection = () => {
               movies={nowShowing}
               columns="grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5"
               animated={true}
-              staggerDelay={80}
               ctaLabel="View details"
             />
           </div>

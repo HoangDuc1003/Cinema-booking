@@ -94,7 +94,7 @@ const MyBookings = () => {
         toast.error(data.message || 'Failed to delete', { id: toastId });
       }
     } catch (error) {
-      toast.error(error.message || 'Error deleting booking', { id: toastId });
+      toast.error(error.response?.data?.message || error.message || 'Error deleting booking', { id: toastId });
     }
   }, [axios]);
 
@@ -345,7 +345,6 @@ const MyBookings = () => {
             movies={suggestions}
             columns="grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
             animated={true}
-            staggerDelay={100}
           />
         </div>
       )}

@@ -3,49 +3,32 @@ import MovieCard from './MovieCard';
 import useScrollReveal from '../hooks/useScrollReveal';
 
 /**
- * One card plus its own reveal trigger. Observing per card (instead of once for
- * the whole grid) is what makes the effect track the scroll: rows animate in as
- * they reach the viewport rather than all at once when the grid is first seen.
- */
-const GridItem = ({ movie, delay, animated, ctaLabel }) => {
-  const { ref, isRevealed } = useScrollReveal();
-  return (
-    <div
-      ref={ref}
-      className={`catalog-grid-item${animated && isRevealed ? ' is-entering' : ''}`}
-      style={{ '--catalog-card-delay': `${delay}ms` }}
-    >
-      <MovieCard movie={movie} ctaLabel={ctaLabel} />
-    </div>
-  );
-};
-
-/**
  * @param {Array} movies
  * @param {string} columns
  * @param {boolean} animated
- * @param {number} staggerDelay
  */
 const MovieGrid = ({
   movies = [],
   columns = 'grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5',
   animated = true,
-  staggerDelay = 30,
   ctaLabel,
 }) => {
+  // One trigger for the whole grid: every card rises together, once, when the
+  // grid's top edge reaches the viewport. Observing each card made rows rise one
+  // after another as the page scrolled. threshold 0 because a tall grid's visible
+  // share can stay small even when its first row is fully on screen.
+  const { ref, isRevealed } = useScrollReveal({ threshold: 0, rootMargin: '0px 0px -60px 0px' });
   if (!movies?.length) return null;
 
   return (
-    <div className={`catalog-movie-grid grid ${columns} w-full gap-3 sm:gap-6`}>
+    <div ref={ref} className={`catalog-movie-grid grid ${columns} w-full gap-3 sm:gap-6`}>
       {movies.map((movie, index) => (
-        <GridItem
+        <div
           key={movie._id || movie.id || index}
-          movie={movie}
-          animated={animated}
-          ctaLabel={ctaLabel}
-          // Stagger inside a row only; a long list must not accumulate delay.
-          delay={(index % 5) * staggerDelay}
-        />
+          className={`catalog-grid-item${animated && isRevealed ? ' is-entering' : ''}`}
+        >
+          <MovieCard movie={movie} ctaLabel={ctaLabel} />
+        </div>
       ))}
     </div>
   );

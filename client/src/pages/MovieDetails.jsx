@@ -364,7 +364,6 @@ const MovieDetails = () => {
                 movies={movies}
                 columns="grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5"
                 animated
-                staggerDelay={80}
               />
             )}
           </div>

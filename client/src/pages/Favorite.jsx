@@ -27,7 +27,6 @@ const Favorite = () => {
             <MovieGrid
               movies={movies}
               animated={true}
-              staggerDelay={30}
             />
           ) : (
             <CatalogState

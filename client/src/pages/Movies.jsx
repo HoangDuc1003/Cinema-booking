@@ -94,7 +94,6 @@ const Movies = () => {
           <MovieGrid
             movies={displayedMovies}
             animated={true}
-            staggerDelay={30}
           />
         ) : (
           <CatalogState

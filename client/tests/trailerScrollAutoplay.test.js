@@ -148,16 +148,19 @@ test('the trailer jump centres its target and never scrolls past a tall one', as
   assert.match(source, /reducedMotion \? 'auto' : 'smooth'/);
 });
 
-test('movie cards reveal individually as the grid scrolls past, and stay visible without an observer', async () => {
+test('movie cards rise together once for the whole grid, and stay visible without an observer', async () => {
   const [grid, hook, css] = await Promise.all([
     read('../src/components/MovieGrid.jsx'),
     read('../src/hooks/useScrollReveal.js'),
     read('../src/index.css'),
   ]);
 
-  assert.match(grid, /const GridItem = /);
-  assert.match(grid, /useScrollReveal\(\)/);
+  // One observer target (the grid), not one per card: rows must not rise one by one.
+  assert.doesNotMatch(grid, /const GridItem = /);
+  assert.equal(grid.match(/useScrollReveal\(/g).length, 1);
+  assert.match(grid, /<div ref=\{ref\} className=\{`catalog-movie-grid/);
   assert.match(grid, /animated && isRevealed \? ' is-entering' : ''/);
+  assert.doesNotMatch(css, /--catalog-card-delay/);
   assert.match(hook, /const pools = new Map\(\)/);
   assert.match(hook, /observer\.disconnect\(\)/);
   assert.match(hook, /typeof IntersectionObserver === 'undefined'/);

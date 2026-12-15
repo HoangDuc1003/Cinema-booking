@@ -7,6 +7,7 @@ import { fetchHomeTrailers } from '../services/tmdb';
 import { useMediaQuery, useSaveData } from './hero/useHeroEnvironment';
 import { getTmdbImageUrl } from './hero/heroImages';
 import useEdgeSwipeGuard from '../hooks/useEdgeSwipeGuard';
+import useRailAutoScroll from '../hooks/useRailAutoScroll';
 
 const MAX_TRAILER_CANDIDATES = 10;
 const EMPTY_MOVIES = Object.freeze([]);
@@ -268,6 +269,11 @@ const TrailerSection = ({ featuredMovie = null, sectionId = 'home-trailer-sectio
   const selectedIndex = Math.max(0, items.findIndex((item) => item.movieId === selectedMovieId));
   const current = items[selectedIndex] || items[0] || null;
   const availableCount = items.filter((item) => item.trailer?.available).length;
+  // The selector rail drifts right to left on its own; reduced motion keeps it still.
+  const { looping: railLooping, pause: pauseRail } = useRailAutoScroll(railRef, {
+    enabled: !reducedMotion,
+    itemCount: items.length,
+  });
   const loading = !sourcesSettled || (requestKey && requestState.key !== requestKey);
   const allUnavailable = !loading && items.length > 0 && availableCount === 0;
 
@@ -346,6 +352,7 @@ const TrailerSection = ({ featuredMovie = null, sectionId = 'home-trailer-sectio
   const scrollRail = (direction) => {
     const rail = railRef.current;
     if (!rail) return;
+    pauseRail();
     rail.scrollBy({
       left: direction * Math.max(220, rail.clientWidth * 0.72),
       behavior: reducedMotion ? 'auto' : 'smooth',
@@ -466,21 +473,30 @@ const TrailerSection = ({ featuredMovie = null, sectionId = 'home-trailer-sectio
 
             <div
               ref={guardRail}
-              className="flex min-w-0 flex-1 snap-x snap-mandatory gap-3 overflow-x-auto overscroll-x-contain pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+              data-rail-looping={railLooping ? 'true' : 'false'}
+              // Snapping would pull the drift back to a card edge every frame, so it
+              // only applies while the rail is still.
+              className={`flex min-w-0 flex-1 gap-3 overflow-x-auto overscroll-x-contain pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${railLooping ? '' : 'snap-x snap-mandatory'}`}
               aria-label="Trailer movie selector"
             >
-              {items.map((item) => {
+              {[...items.map((item) => [item, false]), ...(railLooping ? items.map((item) => [item, true]) : [])].map(([item, clone]) => {
                 const selected = item.movieId === current?.movieId;
                 const title = item.movie.title || item.movie.name || 'Movie';
                 const thumbnail = item.trailer?.thumbnailUrl || imageFor(item.movie, 'w300');
                 return (
                   <button
-                    key={item.movieId}
+                    key={clone ? `clone-${item.movieId}` : item.movieId}
                     type="button"
                     onClick={() => selectMovie(item.movieId, item.trailer?.available ? item.trailer.key : '')}
-                    aria-pressed={selected}
-                    aria-controls={`${sectionId}-player`}
-                    aria-label={`${item.trailer?.available ? 'Play trailer for' : 'Select'} ${title}`}
+                    // The second copy only exists to make the drift seamless; screen
+                    // readers and Tab see each movie once.
+                    {...(clone
+                      ? { 'aria-hidden': true, tabIndex: -1, 'data-rail-clone': 'true' }
+                      : {
+                        'aria-pressed': selected,
+                        'aria-controls': `${sectionId}-player`,
+                        'aria-label': `${item.trailer?.available ? 'Play trailer for' : 'Select'} ${title}`,
+                      })}
                     className={`group w-[72%] max-w-64 shrink-0 snap-start overflow-hidden rounded-xl border bg-slate-950 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white motion-reduce:transition-none sm:w-[42%] md:w-[30%] lg:w-[23%] ${selected ? 'border-rose-400 shadow-lg shadow-rose-500/15' : 'border-white/10 hover:border-rose-400/50'}`}
                   >
                     <span className="relative block aspect-video overflow-hidden bg-black/50">

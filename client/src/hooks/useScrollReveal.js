@@ -55,15 +55,16 @@ const useScrollReveal = ({
   // Environments without IntersectionObserver (SSR, older browsers, tests) must
   // show the content rather than leave it invisible forever.
   const [isRevealed, setIsRevealed] = useState(() => typeof IntersectionObserver === 'undefined');
-  const elementRef = useRef(null);
+  // The element is state, not a ref: a grid that first renders empty (still
+  // loading) attaches its node later, and the observer has to follow it.
+  const [element, setElement] = useState(null);
   const revealedRef = useRef(isRevealed);
 
   const setRef = useCallback((node) => {
-    elementRef.current = node;
+    setElement(node);
   }, []);
 
   useEffect(() => {
-    const element = elementRef.current;
     if (!element || revealedRef.current || typeof IntersectionObserver === 'undefined') return undefined;
 
     const pool = getPool(threshold, rootMargin);
@@ -77,7 +78,7 @@ const useScrollReveal = ({
     return () => {
       if (!revealedRef.current) pool.unobserve(element);
     };
-  }, [rootMargin, threshold]);
+  }, [element, rootMargin, threshold]);
 
   return { ref: setRef, isRevealed };
 };
