@@ -56,3 +56,19 @@ Counted in Redis so every serverless instance shares them. If Redis is down, req
 `npm start` (or `npm run dev`) runs `bin/server.js`, which listens on `PORT` and shuts down cleanly on SIGTERM/SIGINT: it stops accepting connections, lets in-flight requests finish, then closes MongoDB and Redis (10-second limit). Vercel imports `api/index.js` and never runs `bin/server.js` (a root-level `server.js` would be taken as the Vercel entry and break the deploy).
 
 Without Clerk keys the public catalog still works and signed-in routes answer `503 AUTH_UNAVAILABLE`.
+
+## Local stack and integration tests
+
+`docker compose up -d --wait` starts MongoDB 7 (single-node replica set, needed for transactions), Redis 7 and the API image on `127.0.0.1:3000`. Provider keys come from `server/.env` if it exists; without Clerk keys the API runs in degraded mode.
+
+The integration tests drive the real app over HTTP (Supertest) against those services. Only Stripe's HTTP API and Clerk are faked. Each run uses its own `nitrocine_flow_test_*` database and drops it at the end:
+
+```
+docker compose up -d --wait mongo redis
+cd server
+ALLOW_INTEGRATION_TESTS=true TEST_MONGODB_URI="mongodb://127.0.0.1:27017/nitrocine_test?directConnection=true" TEST_REDIS_URL=redis://127.0.0.1:6379 npm run test:integration
+```
+
+CI runs the same commands in the `Server integration` job, then builds the API image and checks `/api/health`.
+
+`api/index.js` must keep its `import 'express'`: Vercel's Express preset refuses an entry file that does not import express.
