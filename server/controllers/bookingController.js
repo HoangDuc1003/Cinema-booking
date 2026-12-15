@@ -7,7 +7,7 @@ import { rememberJson } from '../services/cacheService.js';
 import { invalidateSeatAvailability } from '../services/cacheInvalidationService.js';
 import { withDistributedLock, LockBusyError } from '../services/lockService.js';
 import { createSeatHolds, releaseSeatHolds } from '../services/seatHoldService.js';
-import { calculateBookingAmount, isMongoDuplicateKey, normalizeSeats } from '../services/seatService.js';
+import { calculateBookingAmount, canExtendHold, isMongoDuplicateKey, normalizeSeats } from '../services/seatService.js';
 import { redisKeys, redisTtl } from '../services/redisKeys.js';
 import ensureCriticalIndexes from '../configs/indexes.js';
 import { getClientOrigin } from '../configs/runtimeConfig.js';
@@ -18,6 +18,7 @@ import {
     getPaymentErrorCode,
     getPaymentErrorStatus,
     getSafeStripeError,
+    releaseCheckoutSession,
 } from '../services/stripeService.js';
 import {
     BookingConflictError,
@@ -27,6 +28,35 @@ import {
 export const isPersistedShowId = (showId) => mongoose.isValidObjectId(String(showId || ''));
 
 const BOOKING_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+// Unpaid bookings a user may hold at once; each one keeps seats off sale.
+const MAX_PENDING_BOOKINGS = 5;
+
+const holdLimitReached = (booking) => !canExtendHold(booking.createdAt, {
+    holdSeconds: redisTtl.seatHold,
+    maxHoldSeconds: redisTtl.maxSeatHold,
+});
+
+const holdLimitError = () => Object.assign(
+    new Error('This booking has been held for as long as allowed. Please choose seats again.'),
+    { statusCode: 410, code: 'HOLD_LIMIT_REACHED' },
+);
+
+/**
+ * Kills the checkout links already issued for these bookings, so only the newest
+ * one can be paid. If one was already paid the money is on its way and nothing
+ * may be re-linked or cancelled; the webhook settles that booking.
+ */
+const releaseCheckouts = async (bookings) => {
+    const sessionIds = [...new Set(bookings.map((booking) => booking.checkoutSessionId).filter(Boolean))];
+    for (const sessionId of sessionIds) {
+        if (await releaseCheckoutSession(sessionId) === 'complete') {
+            throw Object.assign(
+                new Error('This booking has just been paid. Refresh My Bookings in a moment.'),
+                { statusCode: 409, code: 'PAYMENT_IN_PROGRESS' },
+            );
+        }
+    }
+};
 
 // A show is bookable only while it is open and starts inside the booking window.
 const bookableShowFilter = (showId) => ({
@@ -131,6 +161,7 @@ const sendBookingConflict = (res, error) => {
 const extendActiveHold = async (booking) => {
     // Legacy bookings created before SeatReservation rollout have no hold expiry.
     if (!booking.holdExpiresAt) return booking;
+    if (holdLimitReached(booking)) throw holdLimitError();
     const showId = booking.show?._id || booking.show;
     const nextExpiry = new Date(Date.now() + (redisTtl.seatHold * 1000));
 
@@ -178,6 +209,19 @@ export const createBooking = async (req, res) => {
             return res.status(400).json({ success: false, message: 'A valid persisted show ID is required.' });
         }
         seats = normalizeSeats(req.body.selectedSeats);
+        const pendingCount = await Booking.countDocuments({
+            user: userId,
+            isPaid: false,
+            status: 'pending',
+            holdExpiresAt: { $gt: new Date() },
+        });
+        if (pendingCount >= MAX_PENDING_BOOKINGS) {
+            return res.status(429).json({
+                success: false,
+                code: 'TOO_MANY_PENDING_BOOKINGS',
+                message: `You already have ${pendingCount} unpaid bookings. Pay or cancel one in My Bookings first.`,
+            });
+        }
         const show = await resolveShow(showId);
         if (!show) return res.status(404).json({ success: false, message: 'Show not found.' });
         resolvedShow = show;
@@ -270,7 +314,10 @@ export const createBooking = async (req, res) => {
                 origin,
                 userId,
             });
-            await Booking.updateOne({ _id: result._id, isPaid: false }, { paymentLink: checkout.url });
+            await Booking.updateOne({ _id: result._id, isPaid: false }, {
+                paymentLink: checkout.url,
+                checkoutSessionId: checkout.id,
+            });
             return res.status(201).json({
                 success: true,
                 bookingId: result._id,
@@ -368,10 +415,12 @@ export const getUserBookings = async (req, res) => {
     try {
         const { userId } = req.auth();
         const bookings = await Booking.find({ user: userId })
+            .select('-checkoutSessionId -paidCheckoutSessionId')
             .populate({
                 path: 'show',
                 populate: { path: 'movie', select: 'title poster_path runtime genres release_date' },
-                select: 'showDateTime hall showPrice occupiedSeats',
+                // occupiedSeats maps every sold seat to its buyer's user ID; it is not this user's data.
+                select: 'showDateTime hall showPrice',
             })
             .sort({ createdAt: -1 })
             .lean();
@@ -398,7 +447,9 @@ export const payNowBooking = async (req, res) => {
         if (booking.status === 'expired' || booking.holdExpiresAt <= new Date()) {
             return res.status(410).json({ success: false, message: 'The seat hold expired. Please book again.' });
         }
+        if (booking.holdExpiresAt && holdLimitReached(booking)) throw holdLimitError();
 
+        await releaseCheckouts([booking]);
         await extendActiveHold(booking);
         let origin;
         try {
@@ -411,6 +462,7 @@ export const payNowBooking = async (req, res) => {
             });
             await Booking.updateOne({ _id: booking._id, user: userId, isPaid: false }, {
                 paymentLink: checkout.url,
+                checkoutSessionId: checkout.id,
             });
             return res.json({
                 success: true,
@@ -440,7 +492,7 @@ export const payNowBooking = async (req, res) => {
             code: error.code,
             bookingId: booking?._id,
             holdExpiresAt: booking?.holdExpiresAt,
-            message: status === 410 ? error.message : 'Unable to prepare this booking for payment.',
+            message: status === 410 || status === 409 ? error.message : 'Unable to prepare this booking for payment.',
         });
     }
 };
@@ -452,6 +504,8 @@ export const deleteBooking = async (req, res) => {
         if (!booking) return res.status(404).json({ success: false, message: 'Booking not found.' });
         if (booking.isPaid) return res.status(409).json({ success: false, message: 'Cannot delete a paid booking.' });
 
+        // Once its checkout link is dead the booking can no longer be paid behind our back.
+        await releaseCheckouts([booking]);
         const show = await Show.findById(booking.show).lean();
         if (!show) return res.status(404).json({ success: false, message: 'Show not found.' });
 
@@ -462,6 +516,10 @@ export const deleteBooking = async (req, res) => {
                 const session = await mongoose.startSession();
                 try {
                     await session.withTransaction(async () => {
+                        const deleted = await Booking.deleteOne({ _id: booking._id, user: userId, isPaid: false }, { session });
+                        if (!deleted.deletedCount) {
+                            throw Object.assign(new Error('This booking was paid or removed meanwhile.'), { statusCode: 409 });
+                        }
                         await SeatReservation.deleteMany({ booking: booking._id, status: 'held' }).session(session);
 
                         const unset = {};
@@ -471,7 +529,6 @@ export const deleteBooking = async (req, res) => {
                         if (Object.keys(unset).length) {
                             await Show.updateOne({ _id: show._id }, { $unset: unset }, { session });
                         }
-                        await Booking.deleteOne({ _id: booking._id, user: userId, isPaid: false }, { session });
                     });
                 } finally {
                     await session.endSession();
@@ -483,7 +540,7 @@ export const deleteBooking = async (req, res) => {
         await invalidateBookingCaches(show);
         return res.json({ success: true, message: 'Booking cancelled and seats released.' });
     } catch (error) {
-        const status = error instanceof LockBusyError ? 409 : 500;
+        const status = error instanceof LockBusyError || error.statusCode === 409 ? 409 : 500;
         console.error('[deleteBooking]', error.message);
         return res.status(status).json({
             success: false,
@@ -514,7 +571,10 @@ export const payAllBookings = async (req, res) => {
         }
 
         const expiredIdSet = new Set(expiredIds.map(String));
-        const candidates = unpaidBookings.filter((booking) => !expiredIdSet.has(String(booking._id)));
+        const candidates = unpaidBookings.filter((booking) => (
+            !expiredIdSet.has(String(booking._id)) && !(booking.holdExpiresAt && holdLimitReached(booking))
+        ));
+        await releaseCheckouts(candidates);
         for (const booking of candidates) {
             try {
                 await extendActiveHold(booking);
@@ -541,7 +601,7 @@ export const payAllBookings = async (req, res) => {
             });
             await Booking.updateMany(
                 { _id: { $in: validBookings.map((booking) => booking._id) }, user: userId, isPaid: false },
-                { paymentLink: checkout.url },
+                { paymentLink: checkout.url, checkoutSessionId: checkout.id },
             );
             return res.json({
                 success: true,
@@ -574,7 +634,7 @@ export const payAllBookings = async (req, res) => {
             success: false,
             code: error.code,
             bookingIds: validBookings.map((booking) => booking._id),
-            message: error.statusCode === 410 ? error.message : 'Unable to prepare bookings for payment.',
+            message: [409, 410].includes(error.statusCode) ? error.message : 'Unable to prepare bookings for payment.',
         });
     }
 };

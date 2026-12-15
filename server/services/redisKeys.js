@@ -48,6 +48,7 @@ export const redisKeys = {
     bookingLock: (showId) => key('lock', 'booking', showId),
     paymentEvent: (eventId) => key('idempotency', 'stripe', eventId),
     paymentEventLock: (eventId) => key('lock', 'stripe-event', eventId),
+    rateLimit: (name, userId) => key('rate', name, userId),
 };
 
 export const redisTtl = Object.freeze({
@@ -63,6 +64,8 @@ export const redisTtl = Object.freeze({
     // Stripe Checkout requires expires_at to be at least 30 minutes in the future.
     // Keep a one-minute network/clock buffer and use the same TTL for DB + Redis holds.
     seatHold: Math.min(Math.max(parsePositiveInteger(process.env.SEAT_HOLD_TTL_SECONDS, 1860), 1860), 86400),
+    // Total time one booking may keep its seats, renewals included (default 2 hours).
+    maxSeatHold: parsePositiveInteger(process.env.MAX_SEAT_HOLD_SECONDS, 7200),
     bookingLockMs: parsePositiveInteger(process.env.BOOKING_LOCK_TTL_MS, 10000),
     paymentLockMs: parsePositiveInteger(process.env.PAYMENT_LOCK_TTL_MS, 30000),
     paymentIdempotency: parsePositiveInteger(process.env.PAYMENT_IDEMPOTENCY_TTL_SECONDS, 604800),

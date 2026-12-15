@@ -1,10 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculateBookingAmount, normalizeSeats } from '../services/seatService.js';
+import { calculateBookingAmount, canExtendHold, normalizeSeats } from '../services/seatService.js';
 
 test('normalizeSeats normalizes, sorts, and rejects duplicates', () => {
     assert.deepEqual(normalizeSeats(['j10', 'A2', 'c1']), ['A2', 'C1', 'J10']);
     assert.throws(() => normalizeSeats(['A1', 'a1']), /Duplicate seats/);
+});
+
+test('normalizeSeats treats zero-padded seats as the same seat', () => {
+    assert.deepEqual(normalizeSeats(['A01', 'c09']), ['A1', 'C9']);
+    assert.throws(() => normalizeSeats(['A1', 'A01']), /Duplicate seats/);
+    assert.throws(() => normalizeSeats(['A00']), /Invalid seat/);
+});
+
+test('canExtendHold stops renewals past the total hold limit', () => {
+    const createdAt = new Date('2030-01-01T00:00:00.000Z');
+    const options = { holdSeconds: 1860, maxHoldSeconds: 7200 };
+    assert.equal(canExtendHold(createdAt, { ...options, now: createdAt.getTime() + 60_000 }), true);
+    assert.equal(canExtendHold(createdAt, { ...options, now: createdAt.getTime() + 5340_000 }), true);
+    assert.equal(canExtendHold(createdAt, { ...options, now: createdAt.getTime() + 5341_000 }), false);
+    assert.equal(canExtendHold(undefined, options), true);
 });
 
 test('normalizeSeats enforces the real seat layout and booking limit', () => {

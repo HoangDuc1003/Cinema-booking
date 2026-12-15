@@ -114,6 +114,41 @@ export const createBatchCheckoutSession = async (
     });
 };
 
+/**
+ * Makes an old checkout link unpayable before it is replaced or its booking is
+ * cancelled. Returns the session's final state: 'expired', or 'complete' when
+ * the customer has already paid it (the caller must then not cancel or re-link).
+ */
+export const releaseCheckoutSession = async (sessionId, stripe = getStripeClient()) => {
+    if (!sessionId) return 'none';
+    try {
+        await stripe.checkout.sessions.expire(sessionId);
+        return 'expired';
+    } catch (error) {
+        // Stripe can only expire an open session; anything else needs its real state.
+        const session = await stripe.checkout.sessions.retrieve(sessionId);
+        if (session.status === 'open') throw error;
+        return session.status;
+    }
+};
+
+/**
+ * Refunds a payment up to `amountCents` in total. Refunds already made count
+ * towards it, so a webhook that Stripe delivers again never refunds twice.
+ */
+export const refundPayment = async ({ paymentIntent, amountCents, reference }, stripe = getStripeClient()) => {
+    const existing = await stripe.refunds.list({ payment_intent: paymentIntent, limit: 100 });
+    const refunded = existing.data
+        .filter((refund) => !['failed', 'canceled'].includes(refund.status))
+        .reduce((sum, refund) => sum + refund.amount, 0);
+    const owed = amountCents - refunded;
+    if (owed <= 0) return null;
+    return stripe.refunds.create(
+        { payment_intent: paymentIntent, amount: owed, metadata: { reason: 'booking-unfulfilled', reference } },
+        { idempotencyKey: `booking-unfulfilled:${reference}:${owed}` },
+    );
+};
+
 export const buildPaymentRetryPayload = ({ booking, message, error = null }) => ({
     success: false,
     code: getPaymentErrorCode(error),

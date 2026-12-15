@@ -1,5 +1,12 @@
 import { clerkClient } from '@clerk/express';
 
+// An API answers a missing sign-in with 401 JSON. Clerk's requireAuth() redirects
+// to a sign-in page instead, which a fetch follows and reads as a 200.
+export const requireUser = (req, res, next) => {
+    if (req.auth?.()?.userId) return next();
+    return res.status(401).json({ success: false, code: 'AUTHENTICATION_REQUIRED', message: 'Please sign in to continue.' });
+};
+
 export const protectAdmin = async (req, res, next) => {
     try {
         const { userId } = req.auth?.() || {};

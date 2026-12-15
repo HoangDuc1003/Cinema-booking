@@ -9,6 +9,10 @@ const bookingSchema = new mongoose.Schema ({
     status: {type: String, enum: ['pending', 'paid', 'expired'], default: 'pending', index: true},
     holdExpiresAt: {type: Date, required: true, index: true},
     paymentLink : {type: String},
+    // The open checkout, expired before a new one is made or the booking is cancelled.
+    checkoutSessionId: {type: String},
+    // Which checkout paid it, so a second paid checkout is recognised and refunded.
+    paidCheckoutSessionId: {type: String},
 },{timestamps:true})
 
 bookingSchema.index({ user: 1, isPaid: 1, createdAt: -1 });

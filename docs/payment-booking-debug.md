@@ -15,6 +15,7 @@ Set these variables in the server deployment for Production, Preview when needed
 - `STRIPE_WEBHOOK_SECRET`: signing secret for `/api/webhooks/stripe`.
 - `REDIS_URL`: Redis connection string for holds, locks, cache, and idempotency.
 - `SEAT_HOLD_TTL_SECONDS`: defaults to 1860 seconds so Stripe's 30-minute minimum checkout expiry has a 60-second safety buffer.
+- `MAX_SEAT_HOLD_SECONDS`: defaults to 7200. Pay Now renews the hold only while the booking is younger than this.
 
 Never put these values in client `VITE_*` variables or commit them to Git.
 
@@ -41,6 +42,12 @@ The response exposes booleans only:
 - `POST /api/booking/pay-now`: accepts `bookingId`, extends a valid DB hold, recreates missing Redis hold keys, and creates a new Checkout Session.
 - `POST /api/booking/pay-all`: ignores expired bookings, extends active holds, and creates one Checkout Session with `bookingIds` metadata.
 - A repeated create for the same seats and same user returns `EXISTING_PENDING_BOOKING` and `existingBookingId`; another user's hold remains a normal 409 conflict.
+- A user may hold at most five unpaid bookings (`429 TOO_MANY_PENDING_BOOKINGS`), and booking writes are limited to ten a minute per user (`429 RATE_LIMIT_EXCEEDED` with `Retry-After`).
+- Pay Now, Pay All and cancel first expire the booking's previous Checkout Session, so only the newest link can be paid. If that session was already paid they answer `409 PAYMENT_IN_PROGRESS` and the webhook settles the booking.
+
+## Payments that cannot be honoured
+
+The webhook confirms a booking only when the session's `payment_status` is `paid`. If a paid session covers a booking that was cancelled, already paid by another session, or whose seat was sold after the hold ran out, that part of the payment is refunded automatically and logged as `payment-unfulfilled` and `payment-refunded`. Search the logs for those events when reconciling.
 
 ## Safe Vercel diagnosis
 
