@@ -10,6 +10,7 @@ import { createSeatHolds, releaseSeatHolds } from '../services/seatHoldService.j
 import { calculateBookingAmount, canExtendHold, isMongoDuplicateKey, normalizeSeats } from '../services/seatService.js';
 import { redisKeys, redisTtl } from '../services/redisKeys.js';
 import ensureCriticalIndexes from '../configs/indexes.js';
+import { pageWindow, toPagination } from '../core/pagination.js';
 import { getClientOrigin } from '../configs/runtimeConfig.js';
 import {
     buildPaymentRetryPayload,
@@ -414,7 +415,10 @@ export const getOccupiedSeats = async (req, res) => {
 export const getUserBookings = async (req, res) => {
     try {
         const { userId } = req.auth();
-        const bookings = await Booking.find({ user: userId })
+        const query = req.validatedQuery || { page: 1, limit: 20 };
+        const filter = { user: userId, ...(query.status ? { status: query.status } : {}) };
+        const { skip, limit } = pageWindow(query);
+        const [bookings, totalItems] = await Promise.all([Booking.find(filter)
             .select('-checkoutSessionId -paidCheckoutSessionId')
             .populate({
                 path: 'show',
@@ -422,9 +426,15 @@ export const getUserBookings = async (req, res) => {
                 // occupiedSeats maps every sold seat to its buyer's user ID; it is not this user's data.
                 select: 'showDateTime hall showPrice',
             })
-            .sort({ createdAt: -1 })
-            .lean();
-        return res.json({ success: true, bookings: bookings.filter((booking) => booking.show?.movie) });
+            .sort({ createdAt: -1, _id: -1 })
+            .skip(skip)
+            .limit(limit)
+            .lean(), Booking.countDocuments(filter)]);
+        return res.json({
+            success: true,
+            bookings: bookings.filter((booking) => booking.show?.movie),
+            pagination: toPagination(query, totalItems),
+        });
     } catch (error) {
         console.error('[getUserBookings]', error.message);
         return res.status(500).json({ success: false, message: 'Unable to load bookings.' });

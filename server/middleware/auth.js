@@ -20,6 +20,16 @@ export const protectAdmin = async (req, res, next) => {
         return next();
     } catch (error) {
         console.error(JSON.stringify({ event: 'admin-auth-failed', errorCode: error?.code || error?.name || 'AUTH_ERROR' }));
-        return res.status(401).json({ success: false, code: 'AUTHENTICATION_REQUIRED', message: 'Not authorized.' });
+        // Clerk answering 4xx means this user cannot be an admin. Anything else
+        // (network, Clerk outage, missing keys) is ours to fix, not the user's.
+        const status = Number(error?.status);
+        if (status >= 400 && status < 500) {
+            return res.status(401).json({ success: false, code: 'AUTHENTICATION_REQUIRED', message: 'Not authorized.' });
+        }
+        return res.status(503).json({
+            success: false,
+            code: 'AUTH_UNAVAILABLE',
+            message: 'Admin access cannot be checked right now. Please try again.',
+        });
     }
 };

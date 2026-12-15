@@ -1,0 +1,58 @@
+# API conventions
+
+Paths stay under `/api/...` as before; these rules apply to every endpoint.
+
+## Errors
+
+Every error is JSON with a stable `code`. Clients branch on `code`, never on `message`.
+
+```json
+{ "success": false, "code": "VALIDATION_ERROR", "message": "The request is invalid.",
+  "details": [{ "in": "body", "path": "showId", "message": "Must be a valid ID." }],
+  "requestId": "3f0c…" }
+```
+
+| Status | When | Codes |
+|---|---|---|
+| 400 | Input failed its zod schema, or malformed JSON | `VALIDATION_ERROR`, `INVALID_JSON` |
+| 401 | Not signed in | `AUTHENTICATION_REQUIRED` |
+| 403 | Signed in but not an admin | `ADMIN_REQUIRED` |
+| 404 | Unknown route or resource | `NOT_FOUND` |
+| 409 | State conflict (seat taken, payment in progress) | `SEATS_HELD_BY_ANOTHER_CUSTOMER`, `PAYMENT_IN_PROGRESS`, … |
+| 410 | Seat hold expired or reached its limit | `HOLD_LIMIT_REACHED` |
+| 429 | Rate limit or unpaid-booking cap; see `Retry-After` | `RATE_LIMIT_EXCEEDED`, `TOO_MANY_PENDING_BOOKINGS` |
+| 503 | A dependency is down or not configured | `DATABASE_UNAVAILABLE`, `AUTH_UNAVAILABLE` |
+
+5xx messages never include internal details; quote `requestId` (also in the `X-Request-Id` header) when reporting a problem.
+
+## Validation
+
+Routes declare zod schemas for `params`, `query` and `body` (`server/middleware/validate.js`). Parsed values replace the raw ones, unknown body keys are dropped, and objects such as `{ "$ne": null }` are rejected before any database query.
+
+## Pagination
+
+`GET /api/booking/my-bookings?page=1&limit=20&status=paid` (limit 1–100, default 20) and the admin lists `GET /api/admin/all-bookings` and `/all-shows` (default and maximum 100) return:
+
+```json
+{ "success": true, "bookings": [...],
+  "pagination": { "page": 1, "limit": 20, "totalItems": 45, "totalPages": 3, "hasNextPage": true, "hasPreviousPage": false } }
+```
+
+Sorting always ends with `_id`, so pages never overlap.
+
+## Rate limits
+
+Counted in Redis so every serverless instance shares them. If Redis is down, requests go through and the MongoDB cap on unpaid bookings still holds.
+
+| Endpoint | Limit | Key |
+|---|---:|---|
+| Booking create, pay, cancel | 10/min | user |
+| Movie search | 30/min | IP |
+| Admin writes | 20/min | admin |
+| Catalog refresh | 2/min | admin |
+
+## Running the server
+
+`npm start` (or `npm run dev`) runs `server.js`, which listens on `PORT` and shuts down cleanly on SIGTERM/SIGINT: it stops accepting connections, lets in-flight requests finish, then closes MongoDB and Redis (10-second limit). Vercel imports `api/index.js` and never runs `server.js`.
+
+Without Clerk keys the public catalog still works and signed-in routes answer `503 AUTH_UNAVAILABLE`.

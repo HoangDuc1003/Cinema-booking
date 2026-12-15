@@ -33,7 +33,8 @@ const MyBookings = () => {
     const loadBookings = async () => {
       if (!user) { setIsLoading(false); return; }
       try {
-        const { data } = await axios.get('/api/booking/my-bookings');
+        // Newest 100; the server pages longer histories.
+        const { data } = await axios.get('/api/booking/my-bookings', { params: { limit: 100 } });
         if (mounted && data.success) setBookings(data.bookings || []);
       } catch { /* backend unavailable */ }
       finally { if (mounted) setIsLoading(false); }

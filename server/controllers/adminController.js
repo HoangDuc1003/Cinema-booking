@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { pageWindow, toPagination } from '../core/pagination.js';
 import Booking from '../models/Booking.js';
 import Show from '../models/Show.js';
 import User from '../models/User.js';
@@ -18,7 +19,9 @@ export const isAdmin = async (_req, res) => {
     res.json({ success: true, isAdmin: true });
 };
 
+// Dashboard cap on upcoming shows; the list endpoints page instead.
 const ADMIN_LIST_LIMIT = 500;
+const ADMIN_PAGE_LIMIT = 100;
 const SHOW_MOVIE_SELECT = 'title poster_path vote_average runtime release_date';
 
 const failAdminRequest = (res, event, error, message) => {
@@ -57,22 +60,30 @@ export const getDashboardData = async (_req, res) => {
     }
 };
 
-export const getAllShows = async (_req, res) => {
+const adminPage = (req) => req.validatedQuery || { page: 1, limit: ADMIN_PAGE_LIMIT };
+
+export const getAllShows = async (req, res) => {
     try {
-        const shows = await Show.find({ showDateTime: { $gte: new Date() } })
+        const query = adminPage(req);
+        const { skip, limit } = pageWindow(query);
+        const filter = { showDateTime: { $gte: new Date() } };
+        const [shows, totalItems] = await Promise.all([Show.find(filter)
             .populate({ path: 'movie', select: SHOW_MOVIE_SELECT })
-            .sort({ showDateTime: 1 })
-            .limit(ADMIN_LIST_LIMIT)
-            .lean();
-        return res.json({ success: true, shows: shows.filter((show) => show.movie) });
+            .sort({ showDateTime: 1, _id: 1 })
+            .skip(skip)
+            .limit(limit)
+            .lean(), Show.countDocuments(filter)]);
+        return res.json({ success: true, shows: shows.filter((show) => show.movie), pagination: toPagination(query, totalItems) });
     } catch (error) {
         return failAdminRequest(res, 'admin-all-shows-failed', error, 'Unable to load shows.');
     }
 };
 
-export const getAllBookings = async (_req, res) => {
+export const getAllBookings = async (req, res) => {
     try {
-        const bookings = await Booking.find({})
+        const query = adminPage(req);
+        const { skip, limit } = pageWindow(query);
+        const [bookings, totalItems] = await Promise.all([Booking.find({})
             // Only the display name is needed; populating the whole user exposes email and avatar.
             .populate({ path: 'user', select: 'name' })
             .populate({
@@ -80,13 +91,15 @@ export const getAllBookings = async (_req, res) => {
                 select: 'showDateTime hall showPrice movie',
                 populate: { path: 'movie', select: SHOW_MOVIE_SELECT },
             })
-            .sort({ createdAt: -1 })
-            .limit(ADMIN_LIST_LIMIT)
-            .lean();
+            .sort({ createdAt: -1, _id: -1 })
+            .skip(skip)
+            .limit(limit)
+            .lean(), Booking.estimatedDocumentCount()]);
         // A booking whose show or movie was deleted would crash the admin table renderer.
         return res.json({
             success: true,
             bookings: bookings.filter((booking) => booking.user && booking.show?.movie),
+            pagination: toPagination(query, totalItems),
         });
     } catch (error) {
         return failAdminRequest(res, 'admin-all-bookings-failed', error, 'Unable to load bookings.');

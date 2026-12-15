@@ -1,4 +1,5 @@
 import express from 'express';
+import helmet from 'helmet';
 import 'dotenv/config';
 import { clerkMiddleware } from '@clerk/express';
 import connectDB from '../configs/db.js';
@@ -14,9 +15,10 @@ import {
     getPaymentConfigStatus,
     validateClerkConfig,
 } from '../configs/runtimeConfig.js';
-import { createCorsMiddleware, handleCorsError } from '../middleware/corsPolicy.js';
+import { createCorsMiddleware, getAllowedCorsOrigins, handleCorsError } from '../middleware/corsPolicy.js';
 import { errorHandler, notFoundHandler } from '../middleware/errorHandler.js';
 import { requestContext } from '../middleware/requestContext.js';
+import { AppError, ErrorCode } from '../core/errors.js';
 
 process.on('unhandledRejection', (reason) => {
     console.error('[Unhandled rejection]', reason);
@@ -28,9 +30,15 @@ process.on('uncaughtException', (error) => {
 });
 
 const app = express();
+// Vercel's proxy sets X-Forwarded-For to the real client address; per-IP limits read it as req.ip.
+app.set('trust proxy', 1);
 
 app.use(requestContext);
+// Security headers. The image proxy is loaded by <img> tags on the client's
+// own origin, so resources must stay embeddable cross-origin.
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 
+let clerkReady = true;
 try {
     const clerkValidation = validateClerkConfig();
     if (clerkValidation.warning) {
@@ -41,6 +49,7 @@ try {
         }));
     }
 } catch (error) {
+    clerkReady = false;
     console.error(JSON.stringify({ event: 'runtime-config-invalid', config: 'clerk', errorCode: error.code }));
 }
 
@@ -52,7 +61,8 @@ app.use(handleCorsError);
 // Stripe signature verification requires the untouched request bytes.
 app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), stripeWebhooks);
 
-app.use(express.json({ limit: '1mb' }));
+// Every API body is a few IDs or a short form; nothing needs more.
+app.use(express.json({ limit: '100kb' }));
 
 app.get('/', (req, res) => res.send('Server is live!'));
 app.get('/api/health', async (req, res) => res.status(200).json({ success: true, status: 'ok' }));
@@ -93,10 +103,21 @@ app.get('/api/health/ready', async (req, res) => {
     });
 });
 
-app.use(clerkMiddleware({
+// Degraded mode when Clerk keys are missing: the public catalog keeps working,
+// and anything that asks who the user is answers 503 instead of a wrong 401.
+const authUnavailable = (req, _res, next) => {
+    req.auth = () => {
+        throw new AppError(503, ErrorCode.AUTH_UNAVAILABLE, 'Sign-in is temporarily unavailable. Please try again later.');
+    };
+    next();
+};
+
+app.use(clerkReady ? clerkMiddleware({
     secretKey: process.env.CLERK_SECRET_KEY,
     publishableKey: process.env.CLERK_PUBLISHABLE_KEY,
-}));
+    // Only session tokens minted for our own front ends are accepted.
+    authorizedParties: [...getAllowedCorsOrigins()],
+}) : authUnavailable);
 
 app.use(async (req, res, next) => {
     const isPublicShowRead = req.method === 'GET' && req.path.startsWith('/api/show');
@@ -162,12 +183,5 @@ app.use('/api/user', userRouter);
 
 app.use(notFoundHandler);
 app.use(errorHandler);
-
-if (!process.env.VERCEL) {
-    const port = process.env.PORT || 3000;
-    app.listen(port, () => {
-        console.log(`[Server] http://127.0.0.1:${port}`);
-    });
-}
 
 export default app;

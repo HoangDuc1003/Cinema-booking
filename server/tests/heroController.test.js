@@ -102,14 +102,15 @@ test('Home Hero controller returns 304 without a response body for a matching ET
     assert.equal(res.headers.ETag, '"hero-controller-test"');
 });
 
-test('every Hero admin route applies protectAdmin before its action handler', () => {
-    const heroLayers = adminRouter.stack.filter((layer) => layer.route?.path?.startsWith('/hero'));
+test('protectAdmin guards the admin router before any Hero route', () => {
+    const guardIndex = adminRouter.stack.findIndex((layer) => !layer.route && layer.handle?.name === 'protectAdmin');
+    const heroIndexes = adminRouter.stack
+        .map((layer, index) => (layer.route?.path?.startsWith('/hero') ? index : -1))
+        .filter((index) => index >= 0);
     // GET /hero, PUT /hero, POST /hero/randomize — the poster-only surface.
-    assert.equal(heroLayers.length, 3);
-    for (const layer of heroLayers) {
-        assert.equal(layer.route.stack[0]?.handle?.name, 'protectAdmin', layer.route.path);
-        assert.ok(layer.route.stack.length >= 2, layer.route.path);
-    }
+    assert.equal(heroIndexes.length, 3);
+    assert.ok(guardIndex >= 0, 'protectAdmin is mounted on the router');
+    for (const index of heroIndexes) assert.ok(guardIndex < index, adminRouter.stack[index].route.path);
 });
 
 test('updateHeroSettings returns settings, liveHero, and meta on success', async () => {

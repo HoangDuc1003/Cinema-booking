@@ -18,21 +18,7 @@ export const consumeRateLimit = async (key, { limit, windowSeconds }, getClient 
     return count > limit ? Math.max(ttl, 1) : 0;
 };
 
-/**
- * Limits one signed-in user's requests to an endpoint group. Without Redis the
- * request goes ahead: MongoDB still caps unpaid bookings, so this only guards
- * against bursts (Stripe calls, lock contention), not against overselling.
- */
-export const limitPerUser = (name, options, consume = consumeRateLimit) => async (req, res, next) => {
-    const userId = req.auth?.()?.userId;
-    if (!userId) return next();
-    let retryAfter = 0;
-    try {
-        retryAfter = await consume(redisKeys.rateLimit(name, userId), options);
-    } catch (error) {
-        console.warn(JSON.stringify({ event: 'rate-limit-unavailable', name, errorCode: error?.code || error?.name || 'UNKNOWN' }));
-    }
-    if (!retryAfter) return next();
+const rejectOverLimit = (res, retryAfter) => {
     res.set('Retry-After', String(retryAfter));
     return res.status(429).json({
         success: false,
@@ -40,3 +26,26 @@ export const limitPerUser = (name, options, consume = consumeRateLimit) => async
         message: `Too many requests. Please wait ${retryAfter} seconds and try again.`,
     });
 };
+
+/**
+ * Builds a limiter keyed by whatever `identify` returns for a request (no key:
+ * no limit). Without Redis the request goes ahead: MongoDB still caps unpaid
+ * bookings, so limits only guard against bursts, never against overselling.
+ */
+const createLimiter = (identify) => (name, options, consume = consumeRateLimit) => async (req, res, next) => {
+    const id = identify(req);
+    if (!id) return next();
+    let retryAfter = 0;
+    try {
+        retryAfter = await consume(redisKeys.rateLimit(name, id), options);
+    } catch (error) {
+        console.warn(JSON.stringify({ event: 'rate-limit-unavailable', name, errorCode: error?.code || error?.name || 'UNKNOWN' }));
+    }
+    return retryAfter ? rejectOverLimit(res, retryAfter) : next();
+};
+
+/** One signed-in user's requests to an endpoint group. */
+export const limitPerUser = createLimiter((req) => req.auth?.()?.userId);
+
+/** One client IP's requests; `trust proxy` must be set where a proxy fronts the app. */
+export const limitPerIp = createLimiter((req) => req.ip);
