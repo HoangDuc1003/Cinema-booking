@@ -241,7 +241,7 @@ const extendActiveHold = async (booking) => {
  */
 export const prepareBookingPayment = async ({ userId, bookingId, onFound = () => {} }) => {
     if (!mongoose.isValidObjectId(bookingId)) throw new AppError(400, undefined, 'Invalid booking ID.');
-    const booking = await Booking.findOne({ _id: bookingId, user: userId }).populate({
+    const booking = await Booking.findOne({ _id: { $eq: bookingId }, user: userId }).populate({
         path: 'show',
         populate: { path: 'movie' },
     });
@@ -304,7 +304,8 @@ export const attachCheckout = (bookingIds, userId, checkout) => Booking.updateMa
 
 // Cancels an unpaid booking and frees its seats.
 export const cancelBooking = async ({ userId, bookingId }) => {
-    const booking = await Booking.findOne({ _id: bookingId, user: userId }).lean();
+    // $eq: an ID is only ever compared, never read as a query operator.
+    const booking = await Booking.findOne({ _id: { $eq: bookingId }, user: userId }).lean();
     if (!booking) throw new AppError(404, undefined, 'Booking not found.');
     if (booking.isPaid) throw new AppError(409, undefined, 'Cannot delete a paid booking.');
 
