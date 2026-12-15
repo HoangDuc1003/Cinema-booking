@@ -1,9 +1,10 @@
 // Local and container entry point. Vercel imports api/index.js directly and
-// never runs this file, so the app itself must not call listen().
+// would treat a root-level server.js as its entry, so this lives in bin/. It
+// is never run there, so the app itself must not call listen().
 import 'dotenv/config';
 import mongoose from 'mongoose';
-import app from './api/index.js';
-import { getRedisClient } from './configs/redis.js';
+import app from '../api/index.js';
+import { getRedisClient } from '../configs/redis.js';
 
 const port = Number(process.env.PORT) || 3000;
 const SHUTDOWN_TIMEOUT_MS = 10_000;

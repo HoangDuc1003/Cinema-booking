@@ -53,6 +53,6 @@ Counted in Redis so every serverless instance shares them. If Redis is down, req
 
 ## Running the server
 
-`npm start` (or `npm run dev`) runs `server.js`, which listens on `PORT` and shuts down cleanly on SIGTERM/SIGINT: it stops accepting connections, lets in-flight requests finish, then closes MongoDB and Redis (10-second limit). Vercel imports `api/index.js` and never runs `server.js`.
+`npm start` (or `npm run dev`) runs `bin/server.js`, which listens on `PORT` and shuts down cleanly on SIGTERM/SIGINT: it stops accepting connections, lets in-flight requests finish, then closes MongoDB and Redis (10-second limit). Vercel imports `api/index.js` and never runs `bin/server.js` (a root-level `server.js` would be taken as the Vercel entry and break the deploy).
 
 Without Clerk keys the public catalog still works and signed-in routes answer `503 AUTH_UNAVAILABLE`.
