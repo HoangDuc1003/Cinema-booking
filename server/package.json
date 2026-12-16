@@ -5,8 +5,8 @@
   "main": "api/index.js",
   "scripts": {
     "start": "node bin/server.js",
-    "dev": "nodemon bin/server.js",
-    "server": "nodemon bin/server.js",
+    "dev": "node --watch bin/server.js",
+    "server": "node --watch bin/server.js",
     "lint": "eslint .",
     "test": "node --test",
     "test:integration": "node --test --test-force-exit --test-concurrency=1 tests/*.integration.test.js",
@@ -14,7 +14,10 @@
     "sync:now-playing": "node scripts/sync-now-playing.js",
     "seed:catalog": "node scripts/seed.js",
     "migrate:catalog-v2": "node scripts/migrate-catalog-v2.js",
-    "rollback:catalog": "node scripts/rollback-catalog.js"
+    "rollback:catalog": "node scripts/rollback-catalog.js",
+    "typecheck": "tsc --noEmit",
+    "test:coverage": "node --test --experimental-test-coverage",
+    "migrate:seat-aliases": "node scripts/migrate-seat-aliases.js"
   },
   "keywords": [],
   "author": "",
@@ -38,13 +41,22 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.20.8",
     "eslint": "^9.39.5",
     "globals": "^17.12.0",
-    "nodemon": "^3.1.14",
-    "supertest": "^7.3.2"
+    "supertest": "^7.3.2",
+    "typescript": "^5.9.3"
   },
   "overrides": {
-    "serialize-error-cjs": "0.2.0",
-    "node-domexception": "file:./mocks/node-domexception"
+    "inngest": {
+      "zod": "$zod"
+    },
+    "@opentelemetry/api": "1.9.0",
+    "@opentelemetry/auto-instrumentations-node": "0.81.0",
+    "gcp-metadata@8": {
+      ".": "8.1.2",
+      "gaxios": "7.1.2"
+    }
   }
 }

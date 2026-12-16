@@ -1,5 +1,6 @@
 import { connectRedis } from '../configs/redis.js';
 import { redisKeys, redisTtl } from './redisKeys.js';
+import { logFailure } from '../core/logger.js';
 
 const RELEASE_HOLD_SCRIPT = `
 if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -19,7 +20,7 @@ export const createSeatHolds = async ({ showId, seats, bookingId }) => {
         await multi.exec();
         return true;
     } catch (error) {
-        console.warn('[Seat hold] Redis write skipped:', error.message);
+        logFailure('seat-hold-write-skipped', error);
         return false;
     }
 };
@@ -34,7 +35,7 @@ export const releaseSeatHolds = async ({ showId, seats, bookingId }) => {
         })));
         return true;
     } catch (error) {
-        console.warn('[Seat hold] Redis release skipped:', error.message);
+        logFailure('seat-hold-release-skipped', error);
         return false;
     }
 };

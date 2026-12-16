@@ -58,6 +58,4 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
-      # shortcut: fails only on critical; high advisories remain (inngest's bundled zod, client deps).
-      # Raise to --audit-level=high once Dependabot has cleared them.
-      - run: npm audit --omit=dev --audit-level=critical
+      - run: npm audit --omit=dev --audit-level=high

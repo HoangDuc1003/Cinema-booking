@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import ensureCriticalIndexes from './indexes.js';
+import { logFailure } from '../core/logger.js';
 
 // Vercel serverless: reuse connection across warm invocations.
 const runtimeGlobal = globalThis;
@@ -49,10 +50,7 @@ const connectDB = async ({ ensureIndexes = true, timing } = {}) => {
         }).catch((err) => {
             // Reset cache so next invocation retries
             cached.promise = null;
-            console.error(JSON.stringify({
-                event: 'database-connection-failed',
-                errorCode: err?.code || err?.name || 'DATABASE_UNAVAILABLE',
-            }));
+            logFailure('database-connection-failed', err);
             throw safeDatabaseError(err);
         });
 

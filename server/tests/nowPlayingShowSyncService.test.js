@@ -146,7 +146,7 @@ const recordingModels = () => {
             calls.candidates = filter;
             const chain = {
                 select: () => chain,
-                lean: async () => [{ _id: 'old-free' }, { _id: 'old-booked' }],
+                lean: async () => [{ _id: 'old-free', __v: 7 }, { _id: 'old-booked' }],
             };
             return chain;
         },
@@ -198,6 +198,9 @@ test('sync schedules exactly the Hero and Now Showing movies and closes everythi
     assert.ok(calls.movieOps.every((operation) => !operation.updateOne.update.$set && operation.updateOne.upsert));
 
     assert.deepEqual(calls.close.filter.movie.$nin.sort(), ['101', '102', '999']);
+    assert.deepEqual(calls.close.filter._id.$in, ['old-free'], 'a featured movie leaving rotation preserves bookings');
+    assert.deepEqual(calls.close.filter.occupiedSeats, {});
+    assert.equal(calls.close.filter.__v, 7, 'a new hold changes the version before the close');
     assert.equal(calls.close.filter.source, 'tmdb-now-playing');
     assert.equal(calls.close.update.$set.bookingOpen, false);
 
@@ -207,6 +210,7 @@ test('sync schedules exactly the Hero and Now Showing movies and closes everythi
     // Only the show nobody has touched is closed.
     assert.deepEqual(calls.superseded.filter._id.$in, ['old-free']);
     assert.deepEqual(calls.superseded.filter.occupiedSeats, {});
+    assert.equal(calls.superseded.filter.__v, 7);
     assert.equal(result.showsSuperseded, 1);
 
     assert.equal(calls.showOps[0].updateOne.update.$set.bookingOpen, true);

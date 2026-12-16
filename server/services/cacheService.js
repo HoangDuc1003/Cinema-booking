@@ -1,4 +1,5 @@
 import { connectRedis, runWithCommandTimeout } from '../configs/redis.js';
+import { logFailure } from '../core/logger.js';
 
 const withRedis = async (operation, fallback = null, options = {}) => {
     try {
@@ -9,7 +10,7 @@ const withRedis = async (operation, fallback = null, options = {}) => {
             invalidateOnTimeout: options.invalidateOnTimeout ?? true,
         });
     } catch (error) {
-        console.warn('[Redis cache] Bypassed:', error.message);
+        logFailure('redis-cache-bypassed', error);
         return fallback;
     }
 };

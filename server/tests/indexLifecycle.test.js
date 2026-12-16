@@ -9,9 +9,11 @@ test('public MongoDB reads skip booking index verification while mutations retai
         process.env.MONGODB_URI = 'mongodb://test.invalid/nitrocine';
         mongoose.connect = async () => ({ mocked: true });
 
-        const [dbModule, bookingModule, seatModule, catalogModule, runModule] = await Promise.all([
+        const [dbModule, bookingModule, quotaModule, settlementModule, seatModule, catalogModule, runModule] = await Promise.all([
             import('./configs/db.js'),
             import('./models/Booking.js'),
+            import('./models/BookingQuota.js'),
+            import('./models/PaymentSettlement.js'),
             import('./models/SeatReservation.js'),
             import('./models/CatalogBatch.js'),
             import('./models/CatalogRefreshRun.js'),
@@ -19,6 +21,8 @@ test('public MongoDB reads skip booking index verification while mutations retai
         let indexInitCalls = 0;
         for (const model of [
             bookingModule.default,
+            quotaModule.default,
+            settlementModule.default,
             seatModule.default,
             catalogModule.default,
             runModule.default,
@@ -52,5 +56,5 @@ test('public MongoDB reads skip booking index verification while mutations retai
     assert.equal(result.status, 0, result.stderr || result.error?.message);
     const parsed = JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1));
     assert.equal(parsed.publicReadCalls, 0);
-    assert.equal(parsed.mutationCalls, 4);
+    assert.equal(parsed.mutationCalls, 6);
 });

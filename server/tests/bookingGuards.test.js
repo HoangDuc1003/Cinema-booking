@@ -81,6 +81,20 @@ test('releaseCheckoutSession reports a paid checkout instead of hiding it', asyn
     await assert.rejects(releaseCheckoutSession('cs_1', stripeWith('open', true)), /not open/);
 });
 
+test('a completed checkout whose delayed payment failed is as good as expired', async () => {
+    const stripeWith = (status) => ({
+        checkout: {
+            sessions: {
+                expire: async () => { throw new Error('not open'); },
+                retrieve: async () => ({ status: 'complete', payment_intent: { id: 'pi_1', status } }),
+            },
+        },
+    });
+    assert.equal(await releaseCheckoutSession('cs_1', stripeWith('processing')), 'complete');
+    assert.equal(await releaseCheckoutSession('cs_1', stripeWith('succeeded')), 'complete');
+    assert.equal(await releaseCheckoutSession('cs_1', stripeWith('requires_payment_method')), 'expired');
+});
+
 test('refundPayment only refunds what has not been refunded yet', async () => {
     const created = [];
     const stripe = (existing) => ({

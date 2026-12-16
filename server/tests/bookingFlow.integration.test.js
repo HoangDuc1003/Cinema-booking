@@ -46,6 +46,7 @@ describe('booking and payment flow', { skip: !enabled }, () => {
                     payment_status: 'paid',
                     payment_intent: `pi_${sessionId}`,
                     amount_total: session.params.line_items[0].price_data.unit_amount,
+                    currency: session.params.line_items[0].price_data.currency,
                     metadata: session.params.metadata,
                 },
             },
@@ -69,11 +70,11 @@ describe('booking and payment flow', { skip: !enabled }, () => {
             REDIS_URL: process.env.TEST_REDIS_URL || '',
             // Keys of this run never collide with another run or a real app.
             REDIS_KEY_PREFIX: `nitrocine-test-${process.pid}-${Date.now()}`,
-            STRIPE_SECRET_KEY: 'sk_test_integration',
+            STRIPE_SECRET_KEY: 'sk_test_fixture',
             STRIPE_WEBHOOK_SECRET: 'whsec_integration',
             CLIENT_URL: 'http://localhost:5173',
             CLERK_PUBLISHABLE_KEY: 'pk_test_integration',
-            CLERK_SECRET_KEY: 'sk_test_integration',
+            CLERK_SECRET_KEY: 'sk_test_fixture',
         });
 
         const [{ default: supertest }, { default: mongoose }, { default: connectDB }, { createApp }, { getStripeClient }, { getRedisClient }] = await Promise.all([
@@ -181,6 +182,10 @@ describe('booking and payment flow', { skip: !enabled }, () => {
         assert.equal(booking.amount, 20);
         assert.equal(booking.checkoutSessionId, sessionIdOf(res.body.url));
         assert.equal(await models.SeatReservation.countDocuments({ booking: booking._id, status: 'held' }), 2);
+        const mine = await request.get('/api/booking/my-bookings').set(as('user_a'));
+        for (const field of ['paymentLink', 'checkoutSessionId', 'paidCheckoutSessionId', 'user', '__v']) {
+            assert.equal(mine.body.bookings[0][field], undefined, field);
+        }
 
         const seatMap = await request.get(`/api/booking/seat/${show._id}`);
         assert.deepEqual(seatMap.body.occupiedSeats, ['H1', 'H2']);
@@ -237,6 +242,13 @@ describe('booking and payment flow', { skip: !enabled }, () => {
         const cancel = await request.delete(`/api/booking/${res.body.bookingId}`).set(as('user_c'));
         assert.equal(cancel.status, 200, JSON.stringify(cancel.body));
         assert.equal(sessions.get(sessionId).status, 'expired');
+        const cancelled = await models.Booking.findById(res.body.bookingId).lean();
+        assert.equal(cancelled.status, 'cancelled');
+        assert.ok(cancelled.cancelledAt instanceof Date);
+        assert.equal(cancelled.paymentLink, '');
+        assert.equal((await request.get('/api/booking/my-bookings').set(as('user_c'))).body.bookings.length, 0);
+        assert.equal((await request.post('/api/booking/pay-now').set(as('user_c')).send({ bookingId: res.body.bookingId })).status, 404);
+        assert.equal((await request.post('/api/booking/pay-all').set(as('user_c'))).status, 404);
         assert.equal(await models.SeatReservation.countDocuments({ show: show._id, seat: 'C1' }), 0);
 
         // A payment Stripe had already accepted arrives after the cancellation.
@@ -284,6 +296,10 @@ describe('booking and payment flow', { skip: !enabled }, () => {
         const past = new Date(Date.now() - 60_000);
         await models.Booking.updateOne({ _id: late.body.bookingId }, { holdExpiresAt: past });
         await models.SeatReservation.updateMany({ booking: late.body.bookingId }, { expiresAt: past });
+        const pending = await request.get('/api/booking/my-bookings?status=pending').set(as('user_f'));
+        const expired = await request.get('/api/booking/my-bookings?status=expired').set(as('user_f'));
+        assert.equal(pending.body.pagination.totalItems, 0);
+        assert.equal(expired.body.bookings[0].status, 'expired');
 
         const next = await book('user_g', ['F1']);
         assert.equal(next.status, 201, JSON.stringify(next.body));
@@ -322,5 +338,131 @@ describe('booking and payment flow', { skip: !enabled }, () => {
         const sixth = await book('user_h', ['G6']);
         assert.equal(sixth.status, 429);
         assert.equal(sixth.body.code, 'TOO_MANY_PENDING_BOOKINGS');
+    });
+
+    test('parallel holds across unrelated shows still stop at five', async () => {
+        const shows = await models.Show.create(Array.from({ length: 8 }, (_, index) => ({
+            movie: '550', showDateTime: show.showDateTime, hall: `quota-${index}`, showPrice: 10,
+        })));
+        const attempts = await Promise.all(shows.map((item) => book('parallel_quota', ['H1'], item._id)));
+        assert.deepEqual(attempts.map((item) => item.status).sort(), [201, 201, 201, 201, 201, 429, 429, 429]);
+        assert.equal(await models.Booking.countDocuments({ user: 'parallel_quota', status: 'pending' }), 5);
+        assert.equal(await models.SeatReservation.countDocuments({ user: 'parallel_quota', status: 'held' }), 5);
+    });
+
+    test('a cancellation racing a new Stripe link prevents its publication and expires it', async () => {
+        const original = await book('cancel_race', ['J11']);
+        const create = stripe.checkout.sessions.create;
+        let unpublished;
+        let canceled;
+        stripe.checkout.sessions.create = async (params) => {
+            unpublished = await create(params);
+            canceled = await request.delete(`/api/booking/${original.body.bookingId}`).set(as('cancel_race'));
+            return unpublished;
+        };
+        try {
+            const retry = await request.post('/api/booking/pay-now').set(as('cancel_race')).send({ bookingId: original.body.bookingId });
+            assert.equal(canceled.status, 200);
+            assert.equal(retry.status, 409);
+            assert.equal(retry.body.url, undefined);
+            assert.equal(sessions.get(unpublished.id).status, 'expired');
+            assert.equal((await models.Booking.findById(original.body.bookingId)).status, 'cancelled');
+            assert.equal(await models.SeatReservation.countDocuments({ booking: original.body.bookingId }), 0);
+        } finally {
+            stripe.checkout.sessions.create = create;
+        }
+    });
+
+    test('a payment committed between cancellation checks and writes preserves the paid seats', async () => {
+        const original = await book('payment_race', ['J12']);
+        const expire = stripe.checkout.sessions.expire;
+        let payment;
+        stripe.checkout.sessions.expire = async (id) => {
+            payment = await payCheckout(id);
+            return { id, status: 'expired' };
+        };
+        try {
+            const cancel = await request.delete(`/api/booking/${original.body.bookingId}`).set(as('payment_race'));
+            assert.equal(payment.status, 200);
+            assert.equal(cancel.status, 409);
+            assert.equal((await models.Booking.findById(original.body.bookingId)).status, 'paid');
+            assert.equal(await models.SeatReservation.countDocuments({ booking: original.body.bookingId, status: 'confirmed' }), 1);
+        } finally {
+            stripe.checkout.sessions.expire = expire;
+        }
+    });
+
+    test('a checkout outage retains the pending booking and permits an owner retry only', async () => {
+        const create = stripe.checkout.sessions.create;
+        stripe.checkout.sessions.create = async () => {
+            throw Object.assign(new Error('private provider detail'), { type: 'StripeAPIError' });
+        };
+        let held;
+        try {
+            held = await book('retry_outage', ['J13']);
+        } finally {
+            stripe.checkout.sessions.create = create;
+        }
+        assert.equal(held.status, 502);
+        assert.equal(held.body.retryPayment, true);
+        assert.doesNotMatch(JSON.stringify(held.body), /private provider detail/);
+        const body = { bookingId: held.body.bookingId };
+        const retry = (user) => request.post('/api/booking/pay-now').set(as(user)).send(body);
+        assert.equal((await retry('not_owner')).status, 404);
+        assert.equal((await retry('retry_outage')).status, 200);
+        assert.equal(await models.Booking.countDocuments({ user: 'retry_outage' }), 1);
+    });
+
+    test('a failed refund is reconciled once and a distinct Stripe event cannot revive the booking', async () => {
+        const { default: Settlement } = await import('../models/PaymentSettlement.js');
+        const { reconcilePendingRefunds } = await import('../services/stripeSettlementService.js');
+        refunds.length = 0;
+        const held = await book('refund_retry', ['J14']);
+        const checkoutId = sessionIdOf(held.body.url);
+        const cancel = await request.delete(`/api/booking/${held.body.bookingId}`).set(as('refund_retry'));
+        assert.equal(cancel.status, 200);
+        const create = stripe.refunds.create;
+        stripe.refunds.create = async () => { throw new Error('Temporary outage'); };
+        try {
+            assert.equal((await payCheckout(checkoutId)).status, 500);
+        } finally {
+            stripe.refunds.create = create;
+        }
+        const pending = await Settlement.findById(checkoutId).lean();
+        assert.equal(pending.refundCents, 1000);
+        assert.equal(pending.refundSubmittedAt, undefined);
+        await Settlement.collection.updateOne({ _id: checkoutId }, { $set: { updatedAt: new Date(Date.now() - 600000) } });
+        assert.deepEqual(await reconcilePendingRefunds(stripe), { reviewed: 1 });
+        assert.deepEqual(await reconcilePendingRefunds(stripe), { reviewed: 0 });
+        assert.equal((await payCheckout(checkoutId)).status, 200);
+        assert.equal(refunds.length, 1);
+        assert.equal((await models.Booking.findById(held.body.bookingId)).status, 'cancelled');
+    });
+
+    test('legacy aliases block sales before migration and dry-run leaves data unchanged', async () => {
+        const { migrateShowSeats } = await import('../services/seatMigrationService.js');
+        const legacy = await models.Show.create({
+            movie: '550', showDateTime: show.showDateTime, hall: 'legacy', showPrice: 10,
+            occupiedSeats: { H01: 'past' },
+        });
+        const expiresAt = new Date(Date.now() + 600000);
+        const booking = await models.Booking.create({
+            show: legacy._id, user: 'held', bookedSeats: ['H02'], amount: 10, holdExpiresAt: expiresAt,
+        });
+        const reservation = await models.SeatReservation.create({
+            show: legacy._id, user: 'held', booking: booking._id, seat: 'H02', expiresAt,
+        });
+        for (const seat of ['H1', 'H2']) assert.equal((await book('next', [seat], legacy._id)).status, 409);
+        assert.deepEqual((await request.get(`/api/booking/seat/${legacy._id}`)).body.occupiedSeats, ['H1', 'H2']);
+        assert.equal(await migrateShowSeats(legacy._id), 3);
+        assert.equal((await models.SeatReservation.findById(reservation._id)).seat, 'H02');
+        assert.equal(await migrateShowSeats(legacy._id, { apply: true }), 3);
+        assert.equal((await models.SeatReservation.findById(reservation._id)).seat, 'H2');
+        assert.deepEqual((await models.Booking.findById(booking._id).lean()).bookedSeats, ['H2']);
+        assert.deepEqual((await models.Show.findById(legacy._id)).occupiedSeats, { H1: 'past' });
+        assert.equal(await migrateShowSeats(legacy._id, { apply: true }), 0);
+        await models.Show.updateOne({ _id: legacy._id }, { $set: { occupiedSeats: { H1: 'past', H01: 'conflict' } } });
+        await assert.rejects(migrateShowSeats(legacy._id, { apply: true }), /Duplicate occupied seat/);
+        assert.deepEqual((await models.Show.findById(legacy._id)).occupiedSeats, { H1: 'past', H01: 'conflict' });
     });
 });

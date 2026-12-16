@@ -40,8 +40,28 @@ test('an unexpected error hides its internal message but keeps the request ID', 
     assert.equal(res.body.code, 'INTERNAL_ERROR');
     assert.equal(res.body.requestId, 'req-1');
     assert.doesNotMatch(res.body.message, /secret|mongodb/);
-    // The detail still reaches the server log for debugging.
     assert.match(logged[0], /unhandled-request-error/);
+    assert.doesNotMatch(logged[0], /secret|mongodb/);
+});
+
+test('error responses and request logs never reflect provider messages or URLs', () => {
+    const res = fakeResponse();
+    const request = { method: 'GET', path: '/api/private-value', originalUrl: '/api/missing?token=private-value' };
+    const provider = Object.assign(new Error('private-value'), { status: 400, code: 'private-value' });
+    const logged = quietly(() => errorHandler(provider, request, res, () => {}));
+    assert.doesNotMatch(JSON.stringify([logged, res.body]), /private-value/);
+    notFoundHandler(request, res);
+    assert.doesNotMatch(res.body.message, /private-value/);
+});
+
+test('an unexpected failure is logged with its type and place, never its message', () => {
+    const crash = new TypeError('private-value\n    at private-value (line two)');
+    const [line] = quietly(() => errorHandler(crash, { requestId: 'req-3', method: 'GET' }, fakeResponse(), () => {}));
+    const entry = JSON.parse(line);
+    assert.equal(entry.errorCode, 'INTERNAL_ERROR');
+    assert.equal(entry.errorName, 'TypeError');
+    assert.match(entry.at, /errorHandler\.test\.js:\d+/);
+    assert.doesNotMatch(line, /private-value/);
 });
 
 test('client errors keep their status and message', () => {

@@ -18,6 +18,7 @@ test('TMDB image path normalization accepts only allowlisted image sources', () 
     );
     assert.equal(normalizeTmdbImagePath('https://example.com/poster.jpg'), '');
     assert.equal(normalizeTmdbImagePath('file:///etc/passwd'), '');
+    assert.equal(normalizeTmdbImagePath('http://image.tmdb.org/t/p/w780/poster.jpg'), '');
     assert.equal(normalizeTmdbImagePath('../../etc/passwd'), '');
 });
 
@@ -32,6 +33,8 @@ test('TMDB image loader returns validated binary image data', async () => {
     const fetcher = async (url, options) => {
         assert.equal(url, 'https://image.tmdb.org/t/p/w780/poster.jpg');
         assert.equal(options.responseType, 'arraybuffer');
+        assert.equal(options.maxRedirects, 0);
+        assert.ok(options.signal instanceof AbortSignal);
         return {
             data: Uint8Array.from([1, 2, 3, 4]),
             headers: { 'content-type': 'image/jpeg; charset=binary' },
@@ -53,5 +56,10 @@ test('TMDB image loader rejects a non-image upstream response', async () => {
         fetchTmdbImage({ path: '/poster.jpg', size: 'w780', fetcher }),
         /non-image/,
     );
+});
+
+test('TMDB image proxy refuses active SVG documents even from the image origin', async () => {
+    const fetcher = async () => ({ data: Buffer.from('<svg/>'), headers: { 'content-type': 'image/svg+xml' } });
+    await assert.rejects(fetchTmdbImage({ path: '/poster.jpg', fetcher }), /non-image/);
 });
 

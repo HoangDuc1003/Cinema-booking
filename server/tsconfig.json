@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "allowJs": true,
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": ["core/*.ts", "core/response.js", "core/pagination.js", "modules/**/*.ts", "modules/**/*.js",
+    "services/seatService.js", "services/stripeService.js", "services/stripeSettlementService.js"]
+}

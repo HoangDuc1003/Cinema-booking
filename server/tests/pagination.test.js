@@ -18,4 +18,8 @@ test('pagination query applies defaults and refuses oversized pages', () => {
     assert.equal(schema.safeParse({ limit: '1000' }).success, false);
     assert.equal(schema.safeParse({ page: '0' }).success, false);
     assert.equal(schema.safeParse({ page: { $gt: '' } }).success, false);
+    for (const value of [['2'], ['2', '3'], true, '1e2', '0x10', ' 2 ', NaN]) {
+        assert.equal(schema.safeParse({ limit: value }).success, false);
+        assert.equal(schema.safeParse({ page: value }).success, false);
+    }
 });

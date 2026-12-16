@@ -4,6 +4,18 @@ import { invalidateMovieCatalog } from "./cacheInvalidationService.js";
 
 const TRENDING_IMPORT_LIMIT = 10;
 
+// Shared by show details, favorites and the MongoDB fallbacks for TMDB.
+// Apply this projection to old cached records as well as fresh reads.
+const publicMovieFields = [
+    '_id', 'id', 'title', 'overview', 'poster_path', 'backdrop_path', 'release_date',
+    'original_language', 'tagline', 'genres', 'casts', 'vote_average', 'vote_count',
+    'popularity', 'adult', 'runtime',
+];
+export const PUBLIC_MOVIE_SELECT = publicMovieFields.join(' ');
+export const toPublicMovie = (movie) => Object.fromEntries(
+    publicMovieFields.filter((key) => Object.hasOwn(movie, key)).map((key) => [key, movie[key]]),
+);
+
 const toMovieDocument = (movieId, details, credits) => ({
     _id: movieId,
     title: details.title,
@@ -19,6 +31,14 @@ const toMovieDocument = (movieId, details, credits) => ({
     original_language: details.original_language,
 });
 
+export const fetchMovieFromTmdb = async (movieId) => {
+    const [details, credits] = await Promise.all([
+        fetchTmdbJson(`/movie/${movieId}`),
+        fetchTmdbJson(`/movie/${movieId}/credits`),
+    ]);
+    return toMovieDocument(movieId, details, credits);
+};
+
 /**
  * Imports the TMDB daily trending movies that are not stored yet.
  * Uses fetchTmdbJson so the shared API-key check and request timeout apply;
@@ -29,7 +49,7 @@ export const importTrendingMoviesLogic = async () => {
     const movieIds = (trending?.results || [])
         .slice(0, TRENDING_IMPORT_LIMIT)
         .map((movie) => String(movie.id))
-        .filter(Boolean);
+        .filter((id) => /^[1-9]\d{0,11}$/.test(id));
     if (!movieIds.length) return { success: true, count: 0, skipped: 0 };
 
     const existing = await Movie.find({ _id: { $in: movieIds } }).select('_id').lean();
@@ -38,14 +58,11 @@ export const importTrendingMoviesLogic = async () => {
 
     const imported = await Promise.all(missingIds.map(async (movieId) => {
         try {
-            const [details, credits] = await Promise.all([
-                fetchTmdbJson(`/movie/${movieId}`),
-                fetchTmdbJson(`/movie/${movieId}/credits`),
-            ]);
+            const movie = await fetchMovieFromTmdb(movieId);
             // Upsert so a concurrent import cannot fail the whole batch on a duplicate key.
             await Movie.updateOne(
                 { _id: movieId },
-                { $setOnInsert: toMovieDocument(movieId, details, credits) },
+                { $setOnInsert: movie },
                 { upsert: true },
             );
             return true;

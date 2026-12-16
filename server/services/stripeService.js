@@ -1,11 +1,17 @@
+// @ts-check
 import Stripe from 'stripe';
 import { RuntimeConfigError, requireStripeSecret, requireStripeWebhookSecret } from '../configs/runtimeConfig.js';
 import { redisTtl } from './redisKeys.js';
 
+/** @typedef {{ _id: { toString(): string }, user: string, amount: number }} PayableBooking */
+
+/** @type {Stripe | undefined} */
 let stripeClient;
+/** @type {string | undefined} */
 let stripeClientKey;
 
 export class PaymentAmountError extends Error {
+    /** @param {string} message */
     constructor(message) {
         super(message);
         this.name = 'PaymentAmountError';
@@ -17,7 +23,7 @@ export class PaymentAmountError extends Error {
 export const getStripeClient = (env = process.env) => {
     const secret = requireStripeSecret(env);
     if (!stripeClient || stripeClientKey !== secret) {
-        stripeClient = new Stripe(secret);
+        stripeClient = new Stripe(secret, { timeout: 10000, maxNetworkRetries: 1 });
         stripeClientKey = secret;
     }
     return stripeClient;
@@ -25,6 +31,7 @@ export const getStripeClient = (env = process.env) => {
 
 export const getStripeWebhookSecret = (env = process.env) => requireStripeWebhookSecret(env);
 
+/** @param {unknown} amount */
 export const toStripeUnitAmount = (amount) => {
     const numericAmount = Number(amount);
     if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
@@ -35,15 +42,16 @@ export const toStripeUnitAmount = (amount) => {
     return cents;
 };
 
+/** @param {any} error */
 export const getSafeStripeError = (error) => ({
     name: error?.name,
     type: error?.type,
     code: error?.code,
     statusCode: error?.statusCode,
-    message: error?.message,
     requestId: error?.requestId,
 });
 
+/** @param {any} error */
 export const getPaymentErrorStatus = (error) => {
     if (error instanceof RuntimeConfigError) return 503;
     if (error instanceof PaymentAmountError) return 400;
@@ -51,6 +59,7 @@ export const getPaymentErrorStatus = (error) => {
     return error?.statusCode && error.statusCode >= 400 && error.statusCode < 600 ? error.statusCode : 500;
 };
 
+/** @param {any} error */
 export const getPaymentErrorCode = (error) => {
     if (error instanceof RuntimeConfigError) return 'PAYMENT_CONFIG_UNAVAILABLE';
     if (error instanceof PaymentAmountError) return 'INVALID_PAYMENT_AMOUNT';
@@ -60,6 +69,7 @@ export const getPaymentErrorCode = (error) => {
 
 const checkoutExpiry = () => Math.floor(Date.now() / 1000) + redisTtl.seatHold;
 
+/** @param {{ booking: PayableBooking, movieTitle?: string, origin: string, userId?: string }} order */
 export const createBookingCheckoutSession = async (
     { booking, movieTitle, origin, userId },
     stripe = getStripeClient(),
@@ -85,6 +95,7 @@ export const createBookingCheckoutSession = async (
     });
 };
 
+/** @param {{ bookings: PayableBooking[], origin: string, userId: string }} order */
 export const createBatchCheckoutSession = async (
     { bookings, origin, userId },
     stripe = getStripeClient(),
@@ -118,6 +129,7 @@ export const createBatchCheckoutSession = async (
  * Makes an old checkout link unpayable before it is replaced or its booking is
  * cancelled. Returns the session's final state: 'expired', or 'complete' when
  * the customer has already paid it (the caller must then not cancel or re-link).
+ * @param {string | null | undefined} sessionId
  */
 export const releaseCheckoutSession = async (sessionId, stripe = getStripeClient()) => {
     if (!sessionId) return 'none';
@@ -126,29 +138,39 @@ export const releaseCheckoutSession = async (sessionId, stripe = getStripeClient
         return 'expired';
     } catch (error) {
         // Stripe can only expire an open session; anything else needs its real state.
-        const session = await stripe.checkout.sessions.retrieve(sessionId);
-        if (session.status === 'open') throw error;
+        const session = await stripe.checkout.sessions.retrieve(sessionId, { expand: ['payment_intent'] });
+        if (session.status !== 'expired' && session.status !== 'complete') throw error;
+        // A delayed payment (bank debit) can fail after its checkout completed; no money will come.
+        const intent = /** @type {Stripe.PaymentIntent | null} */ (session.payment_intent);
+        if (intent?.status === 'requires_payment_method' || intent?.status === 'canceled') return 'expired';
         return session.status;
     }
 };
 
+/** @type {Set<string | null>} */
+const DEAD_REFUNDS = new Set(['failed', 'canceled']);
+
 /**
  * Refunds a payment up to `amountCents` in total. Refunds already made count
  * towards it, so a webhook that Stripe delivers again never refunds twice.
+ * @param {{ paymentIntent: string, amountCents: number, reference: string }} owedRefund
  */
 export const refundPayment = async ({ paymentIntent, amountCents, reference }, stripe = getStripeClient()) => {
     const existing = await stripe.refunds.list({ payment_intent: paymentIntent, limit: 100 });
     const refunded = existing.data
-        .filter((refund) => !['failed', 'canceled'].includes(refund.status))
+        .filter((refund) => !DEAD_REFUNDS.has(refund.status))
         .reduce((sum, refund) => sum + refund.amount, 0);
     const owed = amountCents - refunded;
     if (owed <= 0) return null;
-    return stripe.refunds.create(
+    const refund = await stripe.refunds.create(
         { payment_intent: paymentIntent, amount: owed, metadata: { reason: 'booking-unfulfilled', reference } },
         { idempotencyKey: `booking-unfulfilled:${reference}:${owed}` },
     );
+    if (DEAD_REFUNDS.has(refund.status)) throw new Error('Refund unavailable.');
+    return refund;
 };
 
+/** @param {{ booking: { _id: unknown, holdExpiresAt: Date }, message: string, error?: any }} failure */
 export const buildPaymentRetryPayload = ({ booking, message, error = null }) => ({
     success: false,
     code: getPaymentErrorCode(error),

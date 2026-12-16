@@ -1,5 +1,7 @@
 import { clerkClient } from "@clerk/express";
 import Movies from "../models/Movie.js";
+import { logFailure } from '../core/logger.js';
+import { PUBLIC_MOVIE_SELECT, toPublicMovie } from '../services/movieService.js';
 import {
     createDefaultProfile,
     createProfileCollection,
@@ -16,7 +18,7 @@ const isValidMovieId = (value) => /^\d{1,12}$/.test(String(value ?? ''));
 
 const failUserRequest = (res, event, error, message, status = 500) => {
     // Client responses must not carry internal failure details (server/AGENTS.md).
-    console.error(JSON.stringify({ event, errorCode: error?.code || error?.name || 'UNKNOWN' }));
+    logFailure(event, error, { requestId: res.req?.requestId, status });
     return res.status(status).json({ success: false, message });
 };
 
@@ -34,18 +36,16 @@ const getDisplayName = (user) => (
     || 'You'
 );
 
-const persistProfiles = async (client, userId, user, profiles) => {
-    await client.users.updateUserMetadata(userId, {
-        privateMetadata: {
-            ...(user.privateMetadata || {}),
-            [PROFILE_METADATA_KEY]: profiles,
-        },
-    });
+// Clerk merges the keys it receives. Sending the rest of privateMetadata back
+// could restore an admin role that was revoked after it was read.
+const persistProfiles = async (client, userId, profiles) => {
+    await client.users.updateUserMetadata(userId, { privateMetadata: { [PROFILE_METADATA_KEY]: profiles } });
     return profiles;
 };
 
 const handleProfileError = (res, error) => {
     const status = error instanceof ProfileValidationError ? error.status : 500;
+    if (status === 500) logFailure('profile-request-failed', error, { requestId: res.req?.requestId, status });
     const message = error instanceof ProfileValidationError ? error.message : 'Unable to update profiles.';
     return res.status(status).json({ success: false, message });
 };
@@ -57,7 +57,7 @@ export const createUserProfileHandlers = (client) => ({
             const user = await client.users.getUser(userId);
             let profiles = sanitizeProfiles(user.privateMetadata?.[PROFILE_METADATA_KEY]);
             if (!profiles.length) {
-                profiles = await persistProfiles(client, userId, user, [createDefaultProfile(getDisplayName(user))]);
+                profiles = await persistProfiles(client, userId, [createDefaultProfile(getDisplayName(user))]);
             }
             return res.json({ success: true, profiles });
         } catch (error) {
@@ -70,7 +70,7 @@ export const createUserProfileHandlers = (client) => ({
             const userId = requireUserId(req);
             const user = await client.users.getUser(userId);
             const profiles = createProfileCollection(user.privateMetadata?.[PROFILE_METADATA_KEY], req.body);
-            await persistProfiles(client, userId, user, profiles);
+            await persistProfiles(client, userId, profiles);
             return res.status(201).json({ success: true, profiles, profile: profiles.at(-1) });
         } catch (error) {
             return handleProfileError(res, error);
@@ -82,7 +82,7 @@ export const createUserProfileHandlers = (client) => ({
             const userId = requireUserId(req);
             const user = await client.users.getUser(userId);
             const profiles = updateProfileCollection(user.privateMetadata?.[PROFILE_METADATA_KEY], req.params.profileId, req.body);
-            await persistProfiles(client, userId, user, profiles);
+            await persistProfiles(client, userId, profiles);
             return res.json({ success: true, profiles, profile: profiles.find((item) => item.id === req.params.profileId) });
         } catch (error) {
             return handleProfileError(res, error);
@@ -94,7 +94,7 @@ export const createUserProfileHandlers = (client) => ({
             const userId = requireUserId(req);
             const user = await client.users.getUser(userId);
             const profiles = deleteProfileFromCollection(user.privateMetadata?.[PROFILE_METADATA_KEY], req.params.profileId);
-            await persistProfiles(client, userId, user, profiles);
+            await persistProfiles(client, userId, profiles);
             return res.json({ success: true, profiles });
         } catch (error) {
             return handleProfileError(res, error);
@@ -112,13 +112,17 @@ export const resolveFavoriteMovies = async (
     userId,
     {
         getUser = (id) => clerkClient.users.getUser(id),
-        findMovies = (ids) => Movies.find({ _id: { $in: ids } }).lean(),
+        findMovies = (ids) => Movies.find({ _id: { $in: ids } }).select(PUBLIC_MOVIE_SELECT).lean(),
     } = {},
 ) => {
     const user = await getUser(userId);
-    const favorites = user.privateMetadata?.favorites || [];
-    if (!favorites.length) return [];
-    return findMovies(favorites);
+    const favorites = user.privateMetadata?.favorites;
+    if (!Array.isArray(favorites)) return [];
+    // Preserve legacy catalog IDs while excluding objects and operators from the query.
+    const ids = favorites.filter((id) => typeof id === 'string' || Number.isSafeInteger(id))
+        .map(String).filter((id) => /^[\w:-]{1,128}$/.test(id)).slice(0, MAX_FAVORITES);
+    if (!ids.length) return [];
+    return (await findMovies(ids)).map(toPublicMovie);
 };
 
 // GET /api/user/bookings - Legacy alias for GET /api/booking/my-bookings.
@@ -153,7 +157,7 @@ export const updateFavorite = async (req, res) => {
             : [...favorites, movieId];
 
         await clerkClient.users.updateUserMetadata(userId, {
-            privateMetadata: { ...user.privateMetadata, favorites: newFavorites }
+            privateMetadata: { favorites: newFavorites }
         });
 
         return res.json({ success: true, message: "Favorite movies updated.", favorites: newFavorites });

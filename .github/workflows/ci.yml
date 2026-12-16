@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   server:
-    name: Server (lint + test)
+    name: Server (lint + typecheck + test)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -26,6 +26,7 @@ jobs:
           cache-dependency-path: server/package-lock.json
       - run: npm ci
       - run: npm run lint
+      - run: npm run typecheck
       # Unit tests use in-memory fakes; the integration tests skip here and run in
       # the integration job below.
       - run: npm test

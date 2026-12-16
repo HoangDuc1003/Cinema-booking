@@ -6,16 +6,21 @@ import mongoose from 'mongoose';
 import app from '../api/index.js';
 import { getRedisClient } from '../configs/redis.js';
 
-const port = Number(process.env.PORT) || 3000;
+const port = app.locals.port;
 const SHUTDOWN_TIMEOUT_MS = 10_000;
+let shuttingDown = false;
 
-const server = app.listen(port, () => {
+// Express hands a failed listen (port already taken) to this same callback.
+const server = app.listen(port, (error) => {
+    if (error) throw error;
     console.log(`[Server] http://127.0.0.1:${port}`);
 });
 
 // Stop taking new connections, let in-flight requests finish (a booking
 // transaction must not be cut in half), then close the database and Redis.
 const shutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(JSON.stringify({ event: 'shutdown-started', signal }));
     setTimeout(() => {
         console.error(JSON.stringify({ event: 'shutdown-timeout', timeoutMs: SHUTDOWN_TIMEOUT_MS }));
@@ -26,11 +31,13 @@ const shutdown = (signal) => {
         const redis = getRedisClient();
         const results = await Promise.allSettled([
             mongoose.disconnect(),
-            redis?.isOpen ? redis.quit() : null,
+            redis?.isOpen ? redis.close() : null,
         ]);
         const failed = results.filter((result) => result.status === 'rejected');
         console.log(JSON.stringify({ event: 'shutdown-complete', failedClosures: failed.length }));
-        process.exit(failed.length ? 1 : 0);
+        // Let pending writes and closing socket handles drain naturally.
+        // The unref'd deadline above still bounds stuck connections.
+        process.exitCode = failed.length ? 1 : 0;
     });
 };
 

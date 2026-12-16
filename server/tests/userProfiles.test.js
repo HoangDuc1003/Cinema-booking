@@ -10,6 +10,8 @@ import {
 } from '../services/userProfileService.js';
 
 test('profiles are sanitized and arbitrary avatar URLs are rejected', () => {
+  const [created] = createProfileCollection([], { id: 'client-id', name: 'An', avatarId: 'nitro-red' });
+  assert.notEqual(created.id, 'client-id');
   assert.deepEqual(sanitizeProfiles([{ id: 'p1', name: '  An  ', avatarId: ALLOWED_PROFILE_AVATARS[0], secret: true }]), [
     { id: 'p1', name: 'An', avatarId: ALLOWED_PROFILE_AVATARS[0], isKids: false },
   ]);

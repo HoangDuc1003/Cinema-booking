@@ -6,10 +6,16 @@ import {
     createBookingCheckoutSession,
     getPaymentErrorCode,
     getPaymentErrorStatus,
+    getSafeStripeError,
     getStripeClient,
     toStripeUnitAmount,
 } from '../services/stripeService.js';
 import { redisTtl } from '../services/redisKeys.js';
+
+test('provider diagnostics omit raw messages which may contain credentials', () => {
+    const safe = getSafeStripeError(new Error('private-key-hidden'));
+    assert.equal(JSON.stringify(safe).includes('private-key-hidden'), false);
+});
 
 test('Stripe config errors map to 503', () => {
     assert.throws(() => getStripeClient({}), (error) => (

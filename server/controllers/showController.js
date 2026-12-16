@@ -1,8 +1,10 @@
 import Movie from '../models/Movie.js';
 import Show from '../models/Show.js';
-import { importTrendingMoviesLogic } from '../services/movieService.js';
-import { deleteKeys, getJson, rememberJson, setJson } from '../services/cacheService.js';
-import { invalidateMovieCatalog } from '../services/cacheInvalidationService.js';
+import { importTrendingMoviesLogic, fetchMovieFromTmdb, PUBLIC_MOVIE_SELECT, toPublicMovie } from '../services/movieService.js';
+import { getJson, rememberJson, setJson } from '../services/cacheService.js';
+import { AppError } from '../core/errors.js';
+import { logFailure } from '../core/logger.js';
+import { sendSuccess, sendFailure as sendApiFailure } from '../core/response.js';
 import { redisKeys, redisTtl } from '../services/redisKeys.js';
 import { createHeroEtag, getPublicHomeHero, matchesHeroEtag } from '../services/heroService.js';
 import {
@@ -17,13 +19,12 @@ import {
     normalizeTrailerMovieIds,
 } from '../services/tmdbTrailerService.js';
 import { calculateCurrentSlot, getPublicHomePayload } from '../services/catalogRefreshService.js';
-import { groupPersistedShowtimes, parseCinemaShowDateTime } from '../services/showtimeService.js';
-import { requestIdFor } from '../middleware/requestContext.js';
-import { LockBusyError } from '../services/lockService.js';
+import { bookableShows, groupPersistedShowtimes, createShowtimes } from '../services/showtimeService.js';
 import { isScheduledMovie } from '../services/scheduleMovieService.js';
+import { requestIdFor } from '../middleware/requestContext.js';
 import {
-    getBookableNowShowingMovies,
     ensureScheduledShowtimes,
+    getBookableNowShowingMovies,
     isGeneratedScheduleKey,
     isShowtimeGenerationEnabled,
     SCHEDULE_DAYS,
@@ -53,23 +54,25 @@ const validMovieId = (value) => /^\d+$/.test(String(value));
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const toTmdbMovie = (movie) => ({
-    ...movie,
+    ...toPublicMovie(movie),
     id: movie.id || movie._id,
     credits: movie.credits || { cast: movie.casts || [] },
 });
 
 const loadDatabaseMovies = async ({ query = null, limit = 20 } = {}) => {
     const filter = query ? { title: { $regex: escapeRegex(query), $options: 'i' } } : {};
-    const movies = await Movie.find(filter).sort({ updatedAt: -1 }).limit(limit).lean();
+    const movies = await Movie.find(filter).select(PUBLIC_MOVIE_SELECT).sort({ updatedAt: -1 }).limit(limit).lean();
     return { page: 1, total_pages: 1, total_results: movies.length, results: movies.map(toTmdbMovie) };
 };
 
-const withMovieFallback = async (label, remoteLoader, fallbackLoader = loadDatabaseMovies) => {
+const isUnknownToTmdb = (error) => error?.response?.status === 404;
+
+const withMovieFallback = async (label, remoteLoader, fallbackLoader = () => loadDatabaseMovies()) => {
     try {
         return await remoteLoader();
     } catch (error) {
-        console.warn(`[${label}] TMDB unavailable, using MongoDB fallback:`, error.message);
-        return fallbackLoader();
+        logFailure(label + '-tmdb-fallback', error);
+        return fallbackLoader(error);
     }
 };
 
@@ -80,7 +83,7 @@ const sendTmdbResponse = async (res, key, ttl, loader) => {
 
 export const getTmdbPopular = async (req, res) => {
     try {
-        const page = parsePage(req.query.page);
+        const page = parsePage((req.validatedQuery || req.query).page);
         return await sendTmdbResponse(
             res,
             redisKeys.tmdbPopular(page),
@@ -91,7 +94,7 @@ export const getTmdbPopular = async (req, res) => {
             ),
         );
     } catch (error) {
-        console.error('[getTmdbPopular]', error.message);
+        logFailure('getTmdbPopular', error, req);
         return res.status(502).json({ success: false, message: 'Unable to load popular movies.' });
     }
 };
@@ -131,7 +134,7 @@ export const createGetHomeHeroHandler = ({
             cache: payload.cache,
         });
     } catch (error) {
-        console.error('[getHomeHero]', error.message);
+        logFailure('getHomeHero', error, req);
         return res.status(500).json({ success: false, message: 'Unable to load home hero.' });
     }
 };
@@ -147,8 +150,8 @@ export const createGetHomeNowShowingHandler = ({
 
     try {
         const result = await loadHome({
-            limit: req.query.limit,
-            region: req.query.region,
+            limit: (req.validatedQuery || req.query).limit,
+            region: (req.validatedQuery || req.query).region,
         });
         const value = result?.value;
         const timing = {
@@ -276,8 +279,8 @@ export const syncNowPlayingShowsAdmin = async (req, res) => {
 export const getTmdbImage = async (req, res) => {
     try {
         const image = await fetchTmdbImage({
-            path: req.query.path,
-            size: req.query.size,
+            path: (req.validatedQuery || req.query).path,
+            size: (req.validatedQuery || req.query).size,
         });
         return res
             .set('Content-Type', image.contentType)
@@ -286,7 +289,7 @@ export const getTmdbImage = async (req, res) => {
             .send(image.body);
     } catch (error) {
         const status = error.status === 400 ? 400 : 502;
-        console.warn('[getTmdbImage]', error.message);
+        logFailure('getTmdbImage', error, req);
         return res.status(status).json({
             success: false,
             message: status === 400 ? 'Invalid image request.' : 'Unable to load movie image.',
@@ -296,7 +299,7 @@ export const getTmdbImage = async (req, res) => {
 
 export const getTmdbUpcoming = async (req, res) => {
     try {
-        const page = parsePage(req.query.page);
+        const page = parsePage((req.validatedQuery || req.query).page);
         return await sendTmdbResponse(
             res,
             redisKeys.tmdbUpcoming(page),
@@ -307,14 +310,14 @@ export const getTmdbUpcoming = async (req, res) => {
             ),
         );
     } catch (error) {
-        console.error('[getTmdbUpcoming]', error.message);
+        logFailure('getTmdbUpcoming', error, req);
         return res.status(502).json({ success: false, message: 'Unable to load upcoming movies.' });
     }
 };
 
 export const getTmdbNowPlaying = async (req, res) => {
     try {
-        const page = parsePage(req.query.page);
+        const page = parsePage((req.validatedQuery || req.query).page);
         return await sendTmdbResponse(
             res,
             redisKeys.tmdbNowPlaying(page),
@@ -325,7 +328,7 @@ export const getTmdbNowPlaying = async (req, res) => {
             ),
         );
     } catch (error) {
-        console.error('[getTmdbNowPlaying]', error.message);
+        logFailure('getTmdbNowPlaying', error, req);
         return res.status(502).json({ success: false, message: 'Unable to load now-playing movies.' });
     }
 };
@@ -341,15 +344,16 @@ export const getTmdbMovie = async (req, res) => {
             () => withMovieFallback(
                 'getTmdbMovie',
                 () => fetchTmdbJson(`/movie/${movieId}`, { language: 'en-US', append_to_response: 'credits' }),
-                async () => {
-                    const movie = await Movie.findById(movieId).lean();
-                    if (!movie) throw new Error('Movie not found in fallback database');
+                async (tmdbError) => {
+                    const movie = await Movie.findById(movieId).select(PUBLIC_MOVIE_SELECT).lean();
+                    if (!movie) throw tmdbError;
                     return toTmdbMovie(movie);
                 },
             ),
         );
     } catch (error) {
-        console.error('[getTmdbMovie]', error.message);
+        if (isUnknownToTmdb(error)) return res.status(404).json({ success: false, message: 'Movie not found.' });
+        logFailure('getTmdbMovie', error, req);
         return res.status(502).json({ success: false, message: 'Unable to load movie details.' });
     }
 };
@@ -370,7 +374,7 @@ export const createGetTmdbVideosHandler = ({
             () => fetchJson(`/movie/${movieId}/videos`, { language: 'en-US' }),
         );
     } catch (error) {
-        console.error('[getTmdbVideos]', error.message);
+        logFailure('getTmdbVideos', error, req);
         return res.status(502).json({ success: false, message: 'Unable to load movie videos.' });
     }
 };
@@ -409,13 +413,10 @@ export const createGetTmdbTrailersBatchHandler = ({
 
 export const postTmdbTrailers = createGetTmdbTrailersBatchHandler();
 
-const loadBookableMovieIds = async () => Show.distinct('movie', {
-    showDateTime: { $gte: new Date() },
-    hall: { $ne: 'Virtual Hall' },
-});
+const loadBookableMovieIds = async () => Show.distinct('movie', bookableShows());
 
 const loadSimilarMovieFallback = async (movieId, limit = 20) => {
-    const currentMovie = await Movie.findById(movieId).lean();
+    const currentMovie = await Movie.findById(movieId).select(PUBLIC_MOVIE_SELECT).lean();
     const genreIds = (currentMovie?.genres || [])
         .map((genre) => genre?.id)
         .filter(Number.isFinite);
@@ -426,9 +427,9 @@ const loadSimilarMovieFallback = async (movieId, limit = 20) => {
     const genreFilter = genreIds.length
         ? { ...baseFilter, 'genres.id': { $in: genreIds } }
         : baseFilter;
-    let movies = await Movie.find(genreFilter).sort({ vote_average: -1, updatedAt: -1 }).limit(limit).lean();
+    let movies = await Movie.find(genreFilter).select(PUBLIC_MOVIE_SELECT).sort({ vote_average: -1, updatedAt: -1 }).limit(limit).lean();
     if (!movies.length && genreIds.length) {
-        movies = await Movie.find(baseFilter).sort({ vote_average: -1, updatedAt: -1 }).limit(limit).lean();
+        movies = await Movie.find(baseFilter).select(PUBLIC_MOVIE_SELECT).sort({ vote_average: -1, updatedAt: -1 }).limit(limit).lean();
     }
     return {
         page: 1,
@@ -488,7 +489,7 @@ export const createGetTmdbSimilarHandler = ({
         if (!validMovieId(movieId)) {
             return res.status(400).json({ success: false, message: 'Invalid movie ID.' });
         }
-        const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 4, 1), 20);
+        const limit = Math.min(Math.max(Number.parseInt((req.validatedQuery || req.query).limit, 10) || 4, 1), 20);
         return await sendResponse(
             res,
             similarKey(movieId, limit),
@@ -521,7 +522,7 @@ export const createGetTmdbSimilarHandler = ({
             },
         );
     } catch (error) {
-        console.error('[getTmdbSimilar]', error.message);
+        logFailure('getTmdbSimilar', error, req);
         return res.status(502).json({ success: false, message: 'Unable to load similar movies.' });
     }
 };
@@ -532,9 +533,9 @@ export const getTmdbSimilar = createGetTmdbSimilarHandler();
 
 export const searchTmdbMovies = async (req, res) => {
     try {
-        const query = String(req.query.query || '').trim().slice(0, 100);
+        const query = String((req.validatedQuery || req.query).query || '').trim().slice(0, 100);
         if (query.length < 2) return res.status(400).json({ success: false, message: 'Search query is too short.' });
-        const page = parsePage(req.query.page);
+        const page = parsePage((req.validatedQuery || req.query).page);
         return await sendTmdbResponse(
             res,
             redisKeys.tmdbSearch(query, page),
@@ -546,19 +547,20 @@ export const searchTmdbMovies = async (req, res) => {
             ),
         );
     } catch (error) {
-        console.error('[searchTmdbMovies]', error.message);
+        logFailure('searchTmdbMovies', error, req);
         return res.status(502).json({ success: false, message: 'Unable to search movies.' });
     }
 };
 
 export const getTmdbTrailers = async (req, res) => {
     try {
-        const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 10, 1), 20);
+        const limit = Math.min(Math.max(Number.parseInt((req.validatedQuery || req.query).limit, 10) || 10, 1), 20);
         let payload;
         try {
             payload = await getPublicHomePayload(limit, 'US', new Date());
         } catch {
             const movies = await Movie.find({ poster_path: { $nin: [null, ''] } })
+                .select(PUBLIC_MOVIE_SELECT)
                 .sort({ updatedAt: -1 })
                 .limit(limit)
                 .lean();
@@ -588,31 +590,9 @@ export const getTmdbTrailers = async (req, res) => {
             async () => candidates,
         );
     } catch (error) {
-        console.error('[getTmdbTrailers]', error.message);
+        logFailure('getTmdbTrailers', error, req);
         return res.status(500).json({ success: false, message: 'Unable to load trailers.' });
     }
-};
-
-const fetchMovieFromTmdb = async (movieId) => {
-    const [details, credits] = await Promise.all([
-        fetchTmdbJson(`/movie/${movieId}`),
-        fetchTmdbJson(`/movie/${movieId}/credits`),
-    ]);
-
-    return {
-        _id: String(movieId),
-        title: details.title,
-        overview: details.overview,
-        poster_path: details.poster_path,
-        backdrop_path: details.backdrop_path,
-        genres: details.genres,
-        casts: credits.cast,
-        release_date: details.release_date,
-        original_language: details.original_language,
-        tagline: details.tagline || '',
-        vote_average: details.vote_average,
-        runtime: details.runtime,
-    };
 };
 
 export const getNowPlayingMovies = async (req, res) => {
@@ -623,58 +603,21 @@ export const getNowPlayingMovies = async (req, res) => {
         });
         setCacheHeader(res, result.cache).json({ success: true, movies: result.value });
     } catch (error) {
-        console.error('[getNowPlayingMovies]', error.message);
+        logFailure('getNowPlayingMovies', error, req);
         return res.status(500).json({ success: false, message: 'Unable to load movies.' });
     }
 };
 
 export const addShow = async (req, res) => {
     try {
-        const { movieId, showInput, showPrice } = req.body;
-        if (!movieId || !Array.isArray(showInput) || !Number.isFinite(Number(showPrice))) {
-            return res.status(400).json({ success: false, message: 'Invalid show input.' });
-        }
-
-        let movie = await Movie.findById(String(movieId));
-        if (!movie) {
-            const movieDetails = await fetchMovieFromTmdb(movieId);
-            movie = await Movie.findOneAndUpdate(
-                { _id: String(movieId) },
-                { $setOnInsert: movieDetails },
-                { new: true, upsert: true },
-            );
-        }
-
-        const showsToCreate = [];
-        for (const show of showInput) {
-            for (const time of show.times || []) {
-                showsToCreate.push({
-                    movie: String(movieId),
-                    showDateTime: parseCinemaShowDateTime(show.date, time),
-                    showPrice: Number(showPrice),
-                    hall: show.hall || '',
-                    occupiedSeats: {},
-                });
-            }
-        }
-
-        if (!showsToCreate.length) {
-            return res.status(400).json({ success: false, message: 'At least one valid showtime is required.' });
-        }
-        await Show.insertMany(showsToCreate, { ordered: false });
-        await invalidateMovieCatalog(String(movieId));
-        return res.json({ success: true, message: 'Show added successfully.' });
+        await createShowtimes(req.body);
+        return sendSuccess(res, 201, { message: 'Show added successfully.' });
     } catch (error) {
-        console.error('[addShow]', error.message);
-        const status = error instanceof RangeError ? 400 : error?.code === 11000 ? 409 : 500;
-        return res.status(status).json({
-            success: false,
-            message: status === 400
-                ? error.message
-                : status === 409
-                    ? 'One or more showtimes already exist.'
-                    : 'Unable to add shows.',
-        });
+        if (error instanceof AppError) return sendApiFailure(res, error.statusCode, { code: error.code, message: error.message });
+        if (error instanceof RangeError) return sendApiFailure(res, 400, { message: 'Invalid show date or time.' });
+        if (error?.code === 11000) return sendApiFailure(res, 409, { message: 'One or more showtimes already exist.' });
+        logFailure('add-show-failed', error, req);
+        return sendApiFailure(res, error.isAxiosError ? 502 : 500, { message: 'Unable to add shows.' });
     }
 };
 
@@ -683,7 +626,7 @@ export const importTrendingMovies = async (req, res) => {
         const result = await importTrendingMoviesLogic();
         return res.json({ success: true, message: `Successfully imported ${result.count} movies.` });
     } catch (error) {
-        console.error('[importTrendingMovies]', error.message);
+        logFailure('importTrendingMovies', error, req);
         return res.status(500).json({ success: false, message: 'Unable to import movies.' });
     }
 };
@@ -700,9 +643,9 @@ export const getShows = async (req, res) => {
             }),
         );
 
-        setCacheHeader(res, result.cache).json({ success: true, shows: result.value });
+        setCacheHeader(res, result.cache).json({ success: true, shows: result.value.map(toPublicMovie) });
     } catch (error) {
-        console.error('[getShows]', error.message);
+        logFailure('getShows', error, req);
         return res.status(500).json({ success: false, message: 'Unable to load shows.' });
     }
 };
@@ -710,46 +653,41 @@ export const getShows = async (req, res) => {
 export const getCinemas = async (req, res) => {
     try {
         const result = await rememberJson(redisKeys.cinemas(), redisTtl.cinemas, async () => {
-            const halls = await Show.distinct('hall', {
-                showDateTime: { $gte: new Date() },
-                hall: { $ne: 'Virtual Hall' }
-            });
+            const halls = await Show.distinct('hall', bookableShows());
             return [...new Set(halls.map((hall) => hall || 'Standard Hall'))].sort();
         });
-        setCacheHeader(res, result.cache).json({ success: true, cinemas: result.value });
+        setCacheHeader(res, result.cache);
+        return sendSuccess(res, 200, { cinemas: result.value });
     } catch (error) {
-        console.error('[getCinemas]', error.message);
-        return res.status(500).json({ success: false, message: 'Unable to load cinemas.' });
+        logFailure('getCinemas', error, req);
+        return sendApiFailure(res, 500, { message: 'Unable to load cinemas.' });
     }
 };
 
-// Today may legitimately hold fewer shows once some have started, so a schedule
-// is full when enough whole days are covered, not when every day is.
-const isFullSchedule = (dateTime = {}) => Object.values(dateTime)
-    .filter((shows) => Array.isArray(shows) && shows.length >= SHOWS_PER_DAY)
-    .length >= SCHEDULE_DAYS;
+const readOpenShows = (movieId) => Show.find({ movie: movieId, ...bookableShows() })
+    .select('showDateTime showPrice hall scheduleKey').sort({ showDateTime: 1, _id: 1 }).lean();
 
-const readOpenShows = (movieId) => Show.find({
-    movie: movieId,
-    showDateTime: { $gte: new Date() },
-    hall: { $ne: 'Virtual Hall' },
-    // Superseded generated shows are closed, not deleted.
-    bookingOpen: { $ne: false },
-}).sort({ showDateTime: 1 }).lean();
+// Today and the last day of the booking window may be partial; the days between are whole.
+const isFullSchedule = (shows) => Object.values(groupPersistedShowtimes(shows))
+    .filter((day) => day.length >= SHOWS_PER_DAY).length >= SCHEDULE_DAYS - 1;
 
-// Whether this movie's schedule should be kept topped up: it is on the Hero or
-// in Now Showing. `null` means the answer could not be worked out this time.
-const resolveScheduleManaged = async (movieId) => {
+// The scheduled job is the main writer. This fallback keeps a Hero or Now Showing
+// movie bookable when the job is not configured, has not run since a deploy, or the
+// line-up changed after it. It only ever materializes the same deterministic shows
+// for featured movies, so repeated or hostile GETs cannot create anything else.
+const topUpSchedule = async (movieId, shows) => {
+    if (!isShowtimeGenerationEnabled()
+        || isFullSchedule(shows)
+        // An admin's own shows are the schedule.
+        || shows.some((show) => !isGeneratedScheduleKey(show.scheduleKey))) return shows;
     try {
-        return await isScheduledMovie(movieId);
+        if (!await isScheduledMovie(movieId)) return shows;
+        await ensureScheduledShowtimes({ movieId });
     } catch (error) {
-        console.error(JSON.stringify({
-            event: 'schedule-membership-unavailable',
-            movieId,
-            errorCode: error?.code || error?.name || 'UNKNOWN',
-        }));
-        return null;
+        // Whatever is already stored is still served.
+        logFailure('scheduled-showtimes-failed', error);
     }
+    return readOpenShows(movieId);
 };
 
 export const getShow = async (req, res) => {
@@ -760,66 +698,26 @@ export const getShow = async (req, res) => {
         }
 
         const loadShowtimes = async () => {
-            const [initialShows, cachedMovie] = await Promise.all([
-                readOpenShows(movieId),
+            const [shows, cachedMovie] = await Promise.all([
+                readOpenShows(movieId).then((stored) => topUpSchedule(movieId, stored)),
                 getJson(redisKeys.movie(movieId)),
             ]);
-            let shows = initialShows;
-            // An admin's own shows are the schedule; mock shows are never mixed in.
-            const hasManualShows = shows.some((show) => !isGeneratedScheduleKey(show.scheduleKey));
-            let scheduleManaged = false;
-            if (isShowtimeGenerationEnabled() && !hasManualShows) {
-                if (isFullSchedule(groupPersistedShowtimes(shows))) {
-                    scheduleManaged = true;
-                } else {
-                    scheduleManaged = await resolveScheduleManaged(movieId);
-                    if (scheduleManaged) {
-                        try {
-                            await ensureScheduledShowtimes({ movieId });
-                        } catch (error) {
-                            // A concurrent request holding the lock is already doing
-                            // this. Anything else is reported, and whatever is
-                            // persisted is still served.
-                            if (!(error instanceof LockBusyError)) {
-                                console.error(JSON.stringify({
-                                    event: 'scheduled-showtimes-failed',
-                                    movieId,
-                                    errorCode: error?.code || error?.name || 'UNKNOWN',
-                                }));
-                            }
-                        }
-                        shows = await readOpenShows(movieId);
-                    }
-                }
-            }
-            const databaseMovie = cachedMovie ? null : await Movie.findById(movieId).lean();
-            const movie = cachedMovie || databaseMovie || await fetchMovieFromTmdb(movieId);
+            const databaseMovie = cachedMovie ? null : await Movie.findById(movieId).select(PUBLIC_MOVIE_SELECT).lean();
+            const movie = toPublicMovie(cachedMovie || databaseMovie || await fetchMovieFromTmdb(movieId));
             await setJson(redisKeys.movie(movieId), movie, redisTtl.movie);
             return {
                 movie,
                 dateTime: groupPersistedShowtimes(shows),
                 simulated: shows.some((show) => isGeneratedScheduleKey(show.scheduleKey)),
-                scheduleManaged,
             };
         };
 
-        let result = await rememberJson(redisKeys.showtimes(movieId), redisTtl.showtimes, loadShowtimes);
-        // A cached copy of a Hero or Now Showing movie that is not full yet (or
-        // was cached before this field existed) is rebuilt rather than served, so
-        // a movie joining the Hero is bookable at once instead of after the TTL.
-        const staleSchedule = result.cache === 'hit'
-            && isShowtimeGenerationEnabled()
-            && result.value?.scheduleManaged !== false
-            && !isFullSchedule(result.value?.dateTime);
-        if (staleSchedule) {
-            await deleteKeys(redisKeys.showtimes(movieId));
-            result = await rememberJson(redisKeys.showtimes(movieId), redisTtl.showtimes, loadShowtimes);
-        }
-
-        const { scheduleManaged, ...payload } = result.value || {};
-        setCacheHeader(res, result.cache).json({ success: true, ...payload });
+        const result = await rememberJson(redisKeys.showtimes(movieId), redisTtl.showtimes, loadShowtimes);
+        const { movie, dateTime, simulated } = result.value;
+        setCacheHeader(res, result.cache).json({ success: true, movie: toPublicMovie(movie), dateTime, simulated });
     } catch (error) {
-        console.error('[getShow]', error.message);
+        if (isUnknownToTmdb(error)) return res.status(404).json({ success: false, message: 'Movie not found.' });
+        logFailure('getShow', error, req);
         return res.status(500).json({ success: false, message: 'Unable to load showtimes.' });
     }
 };

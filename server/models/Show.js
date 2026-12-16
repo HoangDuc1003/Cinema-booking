@@ -32,7 +32,8 @@ const showSchema = new mongoose.Schema(
 // Keep the legacy schedule identity compatible with existing Atlas deployments.
 // The generated sync additionally uses scheduleKey for cross-run idempotency.
 showSchema.index({ movie: 1, showDateTime: 1, hall: 1 }, { unique: true });
-showSchema.index({ showDateTime: 1 });
+showSchema.index({ showDateTime: 1, _id: 1 });
+showSchema.index({ movie: 1, showDateTime: 1, _id: 1 });
 showSchema.index({ source: 1, region: 1, bookingOpen: 1, showDateTime: 1 });
 showSchema.index(
     { scheduleKey: 1 },

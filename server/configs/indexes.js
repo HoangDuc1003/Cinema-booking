@@ -1,4 +1,6 @@
 import Booking from '../models/Booking.js';
+import BookingQuota from '../models/BookingQuota.js';
+import PaymentSettlement from '../models/PaymentSettlement.js';
 import SeatReservation from '../models/SeatReservation.js';
 import CatalogBatch from '../models/CatalogBatch.js';
 import CatalogRefreshRun from '../models/CatalogRefreshRun.js';
@@ -11,6 +13,8 @@ export const ensureCriticalIndexes = async () => {
     if (!state.promise) {
         state.promise = Promise.all([
             Booking.init(),
+            BookingQuota.init(),
+            PaymentSettlement.init(),
             SeatReservation.init(),
             CatalogBatch.init(),
             CatalogRefreshRun.init(),

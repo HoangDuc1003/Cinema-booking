@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { tmdbRequestOptions } from './tmdbConfig.js';
 
 const TMDB_API_BASE_URL = 'https://api.themoviedb.org/3';
 
@@ -17,7 +18,7 @@ export const fetchTmdbJson = async (path, params = {}) => {
     const { data } = await axios.get(`${TMDB_API_BASE_URL}${path}`, {
         headers: tmdbHeaders(),
         params,
-        timeout: Number(process.env.TMDB_TIMEOUT_MS) || 5000,
+        ...tmdbRequestOptions(),
     });
     return data;
 };

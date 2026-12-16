@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+    createShowtimes,
     SHOWTIME_TIME_ZONE,
     getShowtimeDateKey,
     groupPersistedShowtimes,
@@ -12,6 +13,19 @@ test('admin show input is interpreted in the Vietnam cinema timezone', () => {
     assert.equal(parseCinemaShowDateTime('2026-07-26', '10:00').toISOString(), '2026-07-26T03:00:00.000Z');
     assert.throws(() => parseCinemaShowDateTime('26/07/2026', '10:00'), RangeError);
     assert.throws(() => parseCinemaShowDateTime('2026-07-26', '25:00'), RangeError);
+    assert.throws(() => parseCinemaShowDateTime('2026-02-30', '12:00'), RangeError);
+    assert.equal(parseCinemaShowDateTime('2028-02-29', '00:00').toISOString(), '2028-02-28T17:00:00.000Z');
+});
+
+test('a batch with a past showtime is rejected before any provider call or write', async () => {
+    const past = getShowtimeDateKey(Date.now() - (24 * 60 * 60 * 1000));
+    await assert.rejects(
+        createShowtimes({ movieId: '550', showPrice: 10, showInput: [
+            { date: '2099-01-01', times: ['10:00'] },
+            { date: past, times: ['10:00'] },
+        ] }),
+        { name: 'AppError', statusCode: 400, code: 'VALIDATION_ERROR' },
+    );
 });
 
 test('persisted shows are sorted and grouped by their Vietnam calendar date', () => {

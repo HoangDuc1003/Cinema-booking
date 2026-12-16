@@ -12,6 +12,7 @@ const { default: mongoose } = await import('mongoose');
 const { default: Booking } = await import('../models/Booking.js');
 const { default: Show } = await import('../models/Show.js');
 const { default: SeatReservation } = await import('../models/SeatReservation.js');
+const { default: PaymentSettlement } = await import('../models/PaymentSettlement.js');
 const { getStripeClient } = await import('../services/stripeService.js');
 const { stripeWebhooks } = await import('../controllers/stripeWebhooks.js');
 
@@ -21,12 +22,18 @@ const SHOW_ID = '65f0000000000000000000aa';
 
 let state;
 const reset = ({ bookings = [], seatTakenByOther = false, refunded = 0 } = {}) => {
-    state = { bookings, seatTakenByOther, refunded, bookingWrites: [], refunds: [] };
+    state = { bookings, seatTakenByOther, refunded, bookingWrites: [], refunds: [], ledger: new Map() };
 };
 
 mongoose.startSession = async () => ({ withTransaction: (work) => work(), endSession() {} });
 Booking.find = () => ({ session: async () => state.bookings });
-Booking.updateOne = async (_filter, update) => { state.bookingWrites.push(update.$set); };
+Booking.updateOne = async (_filter, update) => {
+    state.bookingWrites.push(update.$set);
+    return { matchedCount: 1 };
+};
+PaymentSettlement.findById = (id) => ({ session: () => ({ lean: async () => state.ledger.get(id) }) });
+PaymentSettlement.create = async ([entry]) => { state.ledger.set(entry._id, entry); };
+PaymentSettlement.updateOne = async ({ _id }, update) => { Object.assign(state.ledger.get(_id), update.$set); };
 Show.findById = () => ({ session: async () => ({ movie: '550', occupiedSeats: {} }) });
 Show.updateOne = async () => {};
 SeatReservation.deleteMany = () => ({ session: async () => ({}) });
@@ -39,7 +46,10 @@ stripe.refunds.create = async (params) => {
 };
 
 let eventCount = 0;
-const deliver = async ({ sessionId = 'cs_new', paymentStatus = 'paid', amountTotal = 2000 } = {}) => {
+const deliver = async ({
+    sessionId = 'cs_new', paymentStatus = 'paid', amountTotal = 2000,
+    userId = 'user_1', currency = 'usd', invalidSignature = false,
+} = {}) => {
     eventCount += 1;
     const body = JSON.stringify({
         id: `evt_${eventCount}`,
@@ -51,7 +61,8 @@ const deliver = async ({ sessionId = 'cs_new', paymentStatus = 'paid', amountTot
                 payment_status: paymentStatus,
                 payment_intent: 'pi_test',
                 amount_total: amountTotal,
-                metadata: { bookingId: BOOKING_ID },
+                currency,
+                metadata: { bookingId: BOOKING_ID, userId },
             },
         },
     });
@@ -60,7 +71,7 @@ const deliver = async ({ sessionId = 'cs_new', paymentStatus = 'paid', amountTot
         status(code) { this.statusCode = code; return this; },
         json(payload) { this.body = payload; return this; },
     };
-    await stripeWebhooks({ body, headers: { 'stripe-signature': signature } }, res);
+    await stripeWebhooks({ body, headers: { 'stripe-signature': invalidSignature ? 'invalid' : signature } }, res);
     return res;
 };
 
@@ -119,4 +130,84 @@ test('a redelivered event never refunds more than was owed', async () => {
     reset({ bookings: [], refunded: 2000 });
     await deliver();
     assert.deepEqual(state.refunds, []);
+});
+
+test('a cancelled booking stays cancelled when a late payment arrives', async () => {
+    reset({ bookings: [pendingBooking({ status: 'cancelled' })] });
+    const res = await deliver();
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(state.bookingWrites, []);
+    assert.deepEqual(state.refunds, [2000]);
+});
+
+test('a late payment keeps its ticket although the booking was already labelled expired', async () => {
+    reset({ bookings: [pendingBooking({ status: 'expired' })] });
+    await deliver();
+    assert.equal(state.bookingWrites[0]?.status, 'paid');
+    assert.deepEqual(state.refunds, []);
+});
+
+test('an underpaid session cannot confirm a full-price ticket', async () => {
+    reset({ bookings: [pendingBooking()] });
+    const res = await deliver({ amountTotal: 1000 });
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(state.bookingWrites, []);
+    assert.deepEqual(state.refunds, [1000]);
+});
+
+test('a superseded checkout cannot take over the current hold', async () => {
+    reset({ bookings: [pendingBooking({ checkoutSessionId: 'cs_replacement' })] });
+    await deliver({ sessionId: 'cs_superseded' });
+    assert.deepEqual(state.bookingWrites, []);
+    assert.deepEqual(state.refunds, [2000]);
+});
+
+test('a modern hold with no attached session cannot be confirmed by metadata alone', async () => {
+    reset({ bookings: [pendingBooking({ holdExpiresAt: new Date(Date.now() + 60000) })] });
+    await deliver();
+    assert.deepEqual(state.bookingWrites, []);
+    assert.deepEqual(state.refunds, [2000]);
+});
+
+test('a refunded checkout stays refunded even if the seat later becomes free', async () => {
+    reset({ bookings: [pendingBooking()], seatTakenByOther: true });
+    await deliver();
+    state.seatTakenByOther = false;
+    await deliver();
+    assert.deepEqual(state.bookingWrites, []);
+    assert.deepEqual(state.refunds, [2000]);
+});
+
+test('a signature failure cannot create tickets, refunds or settlement records', async () => {
+    reset({ bookings: [pendingBooking()] });
+    assert.equal((await deliver({ invalidSignature: true })).statusCode, 400);
+    assert.deepEqual(state.bookingWrites, []);
+    assert.deepEqual(state.refunds, []);
+    assert.equal(state.ledger.size, 0);
+});
+
+test('a different currency or customer cannot fulfil a booking', async () => {
+    for (const invalid of [{ currency: 'eur' }, { userId: 'user_2' }]) {
+        reset({ bookings: [pendingBooking()] });
+        assert.equal((await deliver(invalid)).statusCode, 200);
+        assert.deepEqual(state.bookingWrites, []);
+        assert.deepEqual(state.refunds, [2000]);
+    }
+});
+
+test('a failed refund resumes from the stored decision even if the seat is now free', async () => {
+    reset({ bookings: [pendingBooking()], seatTakenByOther: true });
+    const create = stripe.refunds.create;
+    stripe.refunds.create = async () => { throw new Error('Temporary outage'); };
+    try {
+        assert.equal((await deliver()).statusCode, 500);
+    } finally {
+        stripe.refunds.create = create;
+    }
+    assert.equal(state.ledger.get('cs_new').refundSubmittedAt, undefined);
+    state.seatTakenByOther = false;
+    assert.equal((await deliver()).statusCode, 200);
+    assert.ok(state.ledger.get('cs_new').refundSubmittedAt);
+    assert.deepEqual(state.bookingWrites, []);
+    assert.deepEqual(state.refunds, [2000]);
 });

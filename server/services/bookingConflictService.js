@@ -1,7 +1,9 @@
+import { canonicalSeat } from './seatService.js';
+
 const sameSeatSet = (left = [], right = []) => {
     if (left.length !== right.length) return false;
-    const rightSet = new Set(right.map(String));
-    return left.every((seat) => rightSet.has(String(seat)));
+    const rightSet = new Set(right.map(canonicalSeat));
+    return left.every((seat) => rightSet.has(canonicalSeat(seat)));
 };
 
 export class BookingConflictError extends Error {

@@ -4,6 +4,19 @@ export const TMDB_REGION = 'VN';
 // All movie text on the site is English, whatever country the viewer is in.
 export const TMDB_LANGUAGE = 'en-US';
 
+// TMDB calls use a fixed HTTPS origin. Keep credentials and image requests on it.
+export const tmdbRequestOptions = (fallbackMs = 5000, rawTimeout = process.env.TMDB_TIMEOUT_MS) => {
+    const configured = Number(rawTimeout);
+    const timeout = Number.isInteger(configured) && configured > 0 && configured <= 30_000
+        ? configured : fallbackMs;
+    return {
+        maxRedirects: 0,
+        maxContentLength: 5 * 1024 * 1024,
+        timeout,
+        signal: AbortSignal.timeout(timeout),
+    };
+};
+
 // TMDB list endpoints return genre IDs only. The movie genre list is fixed, so a
 // static table saves a request per poster.
 export const TMDB_MOVIE_GENRES = Object.freeze({

@@ -1,8 +1,10 @@
-import { Inngest } from 'inngest';
+import { Inngest, NonRetriableError } from 'inngest';
 import connectDB from '../configs/db.js';
 import User from '../models/User.js';
+import { reconcilePendingRefunds } from '../services/stripeSettlementService.js';
+import { logFailure } from '../core/logger.js';
 import { getISOWeekKey, refreshWeeklyCatalog, rotateActiveCatalogSlot } from '../services/catalogRefreshService.js';
-import { syncNowPlayingShows } from '../services/nowPlayingShowSyncService.js';
+import { isShowtimeGenerationEnabled, syncNowPlayingShows } from '../services/nowPlayingShowSyncService.js';
 
 
 // Gracefully handle missing Inngest keys (avoids crashing on Vercel)
@@ -18,15 +20,34 @@ const executeCatalogRefresh = async (options) => {
     }
 };
 
+// The ID goes into a MongoDB filter, where an object would be an operator.
+const requireClerkUserId = ({ id }) => {
+    if (typeof id !== 'string' || !id) throw new NonRetriableError('The Clerk event has no valid user ID.');
+    return id;
+};
+
 try {
     // Create Inngest client
     inngest = new Inngest({ id: "Cinema-booking" });
+
+    const reconcileRefunds = inngest.createFunction(
+        {
+            id: 'reconcile-booking-refunds',
+            triggers: [{ cron: '*/10 * * * *' }],
+            concurrency: { limit: 1 },
+            retries: 1,
+        },
+        async ({ step }) => step.run('retry-pending-refunds', async () => {
+            await connectDB();
+            return reconcilePendingRefunds();
+        }),
+    );
 
     // Background job: Weekly catalog refresh
     const weeklyCatalogRefresh = inngest.createFunction(
         {
             id: "weekly-catalog-refresh",
-            cron: "TZ=Asia/Ho_Chi_Minh 0 3 * * 1",
+            triggers: [{ cron: "TZ=Asia/Ho_Chi_Minh 0 3 * * 1" }],
             retries: 3,
             concurrency: { limit: 1, key: '"catalog-refresh"', scope: 'env' },
         },
@@ -64,7 +85,7 @@ try {
 
     // Background job: Rotate active catalog slot
     const rotateActiveCatalogSlotJob = inngest.createFunction(
-        { id: "rotate-active-catalog-slot", cron: "TZ=Asia/Ho_Chi_Minh 0 8,20 * * *" },
+        { id: "rotate-active-catalog-slot", triggers: [{ cron: "TZ=Asia/Ho_Chi_Minh 0 8,20 * * *" }] },
         async ({ event }) => {
             await connectDB();
             const scheduledAt = new Date(event?.ts || Date.now());
@@ -92,11 +113,12 @@ try {
     const syncVnNowPlayingShows = inngest.createFunction(
         {
             id: 'sync-vn-now-playing-shows',
-            cron: 'TZ=Asia/Ho_Chi_Minh 5 0 * * *',
+            triggers: [{ cron: 'TZ=Asia/Ho_Chi_Minh 5 0,12 * * *' }],
             retries: 3,
             concurrency: { limit: 1, key: '"vn-now-playing-shows"', scope: 'env' },
         },
         async ({ event, step }) => {
+            if (!isShowtimeGenerationEnabled()) return { skipped: true };
             await connectDB();
             const scheduledAt = new Date(event?.ts || Date.now());
             return step.run('sync-vn-now-playing-shows', () => syncNowPlayingShows({
@@ -113,9 +135,10 @@ try {
             triggers: [{ event: 'clerk/user.created' }]
         },
         async ({ event }) => {
+            const id = requireClerkUserId(event.data);
             await connectDB();
 
-            const { id, first_name, last_name, email_addresses, image_url } = event.data;
+            const { first_name, last_name, email_addresses, image_url } = event.data;
 
             const userData = {
                 _id: id,
@@ -136,9 +159,9 @@ try {
             triggers: [{ event: 'clerk/user.deleted' }]
         },
         async ({ event }) => {
+            const id = requireClerkUserId(event.data);
             await connectDB();
 
-            const { id } = event.data;
             const result = await User.findByIdAndDelete(id);
             return { success: true, deleted: !!result, userId: id };
         }
@@ -151,9 +174,10 @@ try {
             triggers: [{ event: 'clerk/user.updated' }]
         },
         async ({ event }) => {
+            const id = requireClerkUserId(event.data);
             await connectDB();
 
-            const { id, first_name, last_name, email_addresses, image_url } = event.data;
+            const { first_name, last_name, email_addresses, image_url } = event.data;
 
             const userData = {
                 email: email_addresses?.[0]?.email_address || '',
@@ -168,6 +192,7 @@ try {
 
     // Export all functions for the Inngest serve handler
     functions = [
+        reconcileRefunds,
         syncUserCreation,
         syncUserDeletion,
         syncUserUpdation,
@@ -177,7 +202,7 @@ try {
         syncVnNowPlayingShows,
     ];
 } catch (error) {
-    console.warn('[Inngest] Initialization skipped — missing config:', error.message);
+    logFailure('inngest-init-failed', error);
     // Create a minimal dummy client so the serve() handler doesn't crash
     inngest = { id: 'Cinema-booking' };
 }

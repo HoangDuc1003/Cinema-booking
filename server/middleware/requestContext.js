@@ -16,6 +16,19 @@ export const requestIdFor = (req) => {
 export const requestContext = (req, res, next) => {
     req.requestId = requestIdFor(req);
     res.set('X-Request-Id', req.requestId);
+    const start = performance.now();
+    res.once('finish', () => {
+        // Use the route template only. Actual path segments can be user data.
+        console.info(JSON.stringify({
+            event: 'http-request',
+            requestId: req.requestId,
+            method: req.method,
+            route: req.route?.path,
+            adminActor: req.adminActor,
+            status: res.statusCode,
+            durationMs: Math.round(performance.now() - start),
+        }));
+    });
     next();
 };
 

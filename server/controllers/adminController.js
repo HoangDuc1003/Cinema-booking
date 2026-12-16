@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { pageWindow, toPagination } from '../core/pagination.js';
+import { sendSuccess, sendFailure as sendApiFailure } from '../core/response.js';
+import { logFailure } from '../core/logger.js';
 import Booking from '../models/Booking.js';
 import Show from '../models/Show.js';
 import User from '../models/User.js';
@@ -23,27 +25,32 @@ export const isAdmin = async (_req, res) => {
 const ADMIN_LIST_LIMIT = 500;
 const ADMIN_PAGE_LIMIT = 100;
 const SHOW_MOVIE_SELECT = 'title poster_path vote_average runtime release_date';
+const SHOW_SELECT = 'movie showDateTime showPrice hall bookingOpen';
+const BOOKING_SELECT = 'user show amount bookedSeats isPaid status holdExpiresAt createdAt';
 
 const failAdminRequest = (res, event, error, message) => {
     // Admin responses must not carry internal failure details (server/AGENTS.md).
-    console.error(JSON.stringify({ event, errorCode: error?.code || error?.name || 'UNKNOWN' }));
-    return res.status(500).json({ success: false, message });
+    logFailure(event, error);
+    return sendApiFailure(res, 500, { message });
 };
 
 export const getDashboardData = async (_req, res) => {
     try {
         // Totals are aggregated in MongoDB; loading every paid booking only to
         // count and sum it grows unbounded with revenue.
-        const [[totals], activeShows, totalUser] = await Promise.all([
+        const active = { showDateTime: { $gte: new Date() }, bookingOpen: { $ne: false } };
+        const [[totals], activeShows, totalActiveShows, totalUser] = await Promise.all([
             Booking.aggregate([
                 { $match: { isPaid: true } },
                 { $group: { _id: null, totalBookings: { $sum: 1 }, totalRevenue: { $sum: '$amount' } } },
             ]),
-            Show.find({ showDateTime: { $gte: new Date() } })
+            Show.find(active)
+                .select(SHOW_SELECT)
                 .populate({ path: 'movie', select: SHOW_MOVIE_SELECT })
                 .sort({ showDateTime: 1 })
                 .limit(ADMIN_LIST_LIMIT)
                 .lean(),
+            Show.countDocuments(active),
             User.countDocuments(),
         ]);
         return res.json({
@@ -52,6 +59,7 @@ export const getDashboardData = async (_req, res) => {
                 totalBookings: totals?.totalBookings || 0,
                 totalRevenue: totals?.totalRevenue || 0,
                 activeShows: activeShows.filter((show) => show.movie),
+                totalActiveShows,
                 totalUser,
             },
         });
@@ -66,14 +74,23 @@ export const getAllShows = async (req, res) => {
     try {
         const query = adminPage(req);
         const { skip, limit } = pageWindow(query);
-        const filter = { showDateTime: { $gte: new Date() } };
+        const filter = { showDateTime: { $gte: new Date() }, ...(query.movieId && { movie: query.movieId }) };
+        const direction = query.sortOrder === 'desc' ? -1 : 1;
         const [shows, totalItems] = await Promise.all([Show.find(filter)
+            .select(SHOW_SELECT + ' occupiedSeats')
             .populate({ path: 'movie', select: SHOW_MOVIE_SELECT })
-            .sort({ showDateTime: 1, _id: 1 })
+            .sort({ showDateTime: direction, _id: direction })
             .skip(skip)
             .limit(limit)
             .lean(), Show.countDocuments(filter)]);
-        return res.json({ success: true, shows: shows.filter((show) => show.movie), pagination: toPagination(query, totalItems) });
+        // Preserve the seat keys used by the admin table, without exposing buyer IDs.
+        return sendSuccess(res, 200, {
+            shows: shows.filter((show) => show.movie).map(({ occupiedSeats, ...show }) => ({
+                ...show,
+                occupiedSeats: Object.fromEntries(Object.keys(occupiedSeats || {}).map((seat) => [seat, true])),
+            })),
+            pagination: toPagination(query, totalItems),
+        });
     } catch (error) {
         return failAdminRequest(res, 'admin-all-shows-failed', error, 'Unable to load shows.');
     }
@@ -83,21 +100,23 @@ export const getAllBookings = async (req, res) => {
     try {
         const query = adminPage(req);
         const { skip, limit } = pageWindow(query);
-        const [bookings, totalItems] = await Promise.all([Booking.find({})
+        const filter = query.status ? { status: query.status } : {};
+        const direction = query.sortOrder === 'asc' ? 1 : -1;
+        const [bookings, totalItems] = await Promise.all([Booking.find(filter)
+            .select(BOOKING_SELECT)
             // Only the display name is needed; populating the whole user exposes email and avatar.
-            .populate({ path: 'user', select: 'name' })
+            .populate({ path: 'user', select: 'name -_id' })
             .populate({
                 path: 'show',
                 select: 'showDateTime hall showPrice movie',
                 populate: { path: 'movie', select: SHOW_MOVIE_SELECT },
             })
-            .sort({ createdAt: -1, _id: -1 })
+            .sort({ createdAt: direction, _id: direction })
             .skip(skip)
             .limit(limit)
-            .lean(), Booking.estimatedDocumentCount()]);
+            .lean(), Booking.countDocuments(filter)]);
         // A booking whose show or movie was deleted would crash the admin table renderer.
-        return res.json({
-            success: true,
+        return sendSuccess(res, 200, {
             bookings: bookings.filter((booking) => booking.user && booking.show?.movie),
             pagination: toPagination(query, totalItems),
         });
@@ -200,7 +219,9 @@ export const getCatalogRefreshStatusAction = async (req, res) => {
         }
         const run = await getCatalogRefreshRun(runId);
         if (!run) return res.status(404).json({ success: false, message: 'Catalog refresh job not found.' });
-        return res.json({ success: true, job: run });
+        // Never return provider error text, internal lock tokens or Clerk IDs, including cached jobs.
+        const { requestedBy, fencingToken, errorMessage, ...job } = run;
+        return res.json({ success: true, job });
     } catch (error) {
         console.error(JSON.stringify({
             event: 'catalog-refresh-status-failed',

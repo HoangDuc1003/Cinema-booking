@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { connectRedis, runWithCommandTimeout } from '../configs/redis.js';
+import { logFailure } from '../core/logger.js';
 
 const RELEASE_SCRIPT = `
 if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -48,7 +49,7 @@ export const releaseLock = async ({ client, key, token }) => {
             arguments: [token],
         }));
     } catch (error) {
-        console.warn('[Redis lock] Release failed:', error.message);
+        logFailure('redis-lock-release-failed', error);
         return false;
     }
 };
@@ -62,7 +63,7 @@ export const acquireLock = async (key, {
     try {
         client = await connectRedis();
     } catch (error) {
-        console.warn('[Redis lock] Unavailable, using database invariant:', error.message);
+        logFailure('redis-lock-unavailable', error);
         return { available: false, acquired: false };
     }
 
@@ -80,7 +81,7 @@ export const acquireLock = async (key, {
             await sleep(retryMs);
         } while (true);
     } catch (error) {
-        console.warn('[Redis lock] Command unavailable, using database invariant:', error.message);
+        logFailure('redis-lock-command-unavailable', error);
         return { available: false, acquired: false };
     }
 

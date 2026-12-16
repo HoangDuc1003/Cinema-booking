@@ -1,43 +1,32 @@
 import { AppError, ErrorCode } from '../core/errors.js';
+import { logFailure } from '../core/logger.js';
+import { sendFailure } from '../core/response.js';
 
-// Unknown API routes answer in the same JSON shape as every other API error,
-// instead of Express's default HTML page.
-export const notFoundHandler = (req, res) => {
-    res.status(404).json({
-        success: false,
-        code: ErrorCode.NOT_FOUND,
-        message: `Route ${req.method} ${req.originalUrl} does not exist.`,
-    });
+export const notFoundHandler = (req, res) => sendFailure(res, 404, {
+    code: ErrorCode.NOT_FOUND,
+    message: `Route ${req.method} ${req.originalUrl.split('?')[0].slice(0, 256)} does not exist.`,
+    ...(req.requestId ? { requestId: req.requestId } : {}),
+});
+
+const publicError = (error, status) => {
+    if (error instanceof AppError) {
+        return { code: error.code, message: error.message, ...(error.details ? { details: error.details } : {}) };
+    }
+    // body-parser includes a sample of the request body in syntax errors.
+    if (error?.type === 'entity.parse.failed') {
+        return { code: ErrorCode.INVALID_JSON, message: 'Unexpected token or invalid JSON syntax.' };
+    }
+    if (status === 413) return { code: ErrorCode.PAYLOAD_TOO_LARGE, message: 'Request body is too large.' };
+    if (status < 500) return { code: ErrorCode.BAD_REQUEST, message: 'The request could not be processed.' };
+    return { code: ErrorCode.INTERNAL_ERROR, message: 'Something went wrong. Please try again.' };
 };
 
-// Last line of defence for errors a controller did not handle. The stack trace
-// and internal message stay in the server log; the client gets a stable code
-// and the request ID it can quote when reporting the problem.
 export const errorHandler = (error, req, res, next) => {
     const requestedStatus = Number(error?.statusCode || error?.status);
-    const status = requestedStatus >= 400 && requestedStatus < 600 ? requestedStatus : 500;
-    // body-parser marks malformed JSON as `entity.parse.failed`.
-    const code = error?.type === 'entity.parse.failed' ? ErrorCode.INVALID_JSON : (error?.code || ErrorCode.INTERNAL_ERROR);
-    // An AppError's message is written for clients; any other 5xx may describe internals.
-    const showMessage = error instanceof AppError || status < 500;
-
-    console.error(JSON.stringify({
-        event: 'unhandled-request-error',
-        requestId: req.requestId,
-        method: req.method,
-        path: req.path,
-        status,
-        errorCode: code,
-        message: error?.message,
-    }));
-
-    // Express can only abort a response that has already started.
+    const status = Number.isInteger(requestedStatus) && requestedStatus >= 400 && requestedStatus < 600
+        ? requestedStatus : 500;
+    const failure = publicError(error, status);
+    logFailure('unhandled-request-error', error, { requestId: req.requestId, method: req.method, status, code: failure.code });
     if (res.headersSent) return next(error);
-    res.status(status).json({
-        success: false,
-        code: typeof code === 'string' ? code : ErrorCode.INTERNAL_ERROR,
-        message: showMessage && error?.message ? error.message : 'Something went wrong. Please try again.',
-        ...(error instanceof AppError && error.details ? { details: error.details } : {}),
-        requestId: req.requestId,
-    });
+    return sendFailure(res, status, { ...failure, requestId: req.requestId });
 };

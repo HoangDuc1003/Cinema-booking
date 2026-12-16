@@ -57,6 +57,25 @@ test('allows production GET with credentials and the exact origin header', async
     assert.notEqual(response.headers.get('access-control-allow-origin'), '*');
 });
 
+test('production never allows configured HTTP origins, wildcards, credentials or garbage, and keeps the rest', () => {
+    for (const origin of ['http://untrusted.example', 'https://*.example', 'https://user@trusted.example', 'not a url']) {
+        const origins = getAllowedCorsOrigins({
+            NODE_ENV: 'production', CLIENT_URL: origin, CORS_ALLOWED_ORIGINS: `${origin},https://trusted.example`,
+        });
+        assert.deepEqual([...origins], [PRODUCTION_CLIENT_ORIGIN, 'https://trusted.example']);
+    }
+});
+
+test('does not normalize malformed request origins into trusted origins', async (t) => {
+    const probe = await createProbeServer({ NODE_ENV: 'production' });
+    t.after(probe.close);
+    for (const Origin of [PRODUCTION_CLIENT_ORIGIN + '/path', 'https://user@nitrocine.vercel.app', 'null']) {
+        const response = await fetch(probe.url, { headers: { Origin } });
+        assert.equal(response.status, 403);
+        assert.equal((await response.json()).code, 'CORS_ORIGIN_DENIED');
+    }
+});
+
 test('handles allowed Clerk authorization preflight before application routes', async (t) => {
     const probe = await createProbeServer({ NODE_ENV: 'production' });
     t.after(probe.close);

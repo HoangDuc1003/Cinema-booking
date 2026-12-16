@@ -42,7 +42,8 @@ export const redisKeys = {
     catalogRefreshState: () => key('catalog', 'refresh-state'),
     nowPlayingSyncLock: () => key('lock', 'now-playing-sync'),
     catalogRefreshJob: (runId) => key('catalog', 'refresh-job', runId),
-    tmdbSearch: (query, page) => key('cache', 'tmdb', 'search', encodeURIComponent(query.toLowerCase()).slice(0, 120), page),
+    // Never truncated: a cut key serves one search the results of another.
+    tmdbSearch: (query, page) => key('cache', 'tmdb', 'search', encodeURIComponent(query.toLowerCase()), page),
     seatMap: (showId) => key('cache', 'seat-map', showId),
     seatHold: (showId, seat) => key('hold', 'show', showId, 'seat', seat),
     bookingLock: (showId) => key('lock', 'booking', showId),

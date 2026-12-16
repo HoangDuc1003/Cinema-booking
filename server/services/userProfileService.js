@@ -36,7 +36,7 @@ const normalizeProfile = (profile, { requireId = true } = {}) => {
     const id = typeof profile?.id === 'string' ? profile.id.trim() : '';
     if (requireId && !id) throw new ProfileValidationError('Profile ID is invalid.');
     return {
-        ...(id ? { id } : {}),
+        ...(requireId ? { id } : {}),
         name: normalizeName(profile?.name),
         avatarId: normalizeAvatarId(profile?.avatarId),
         isKids: profile?.isKids === true,

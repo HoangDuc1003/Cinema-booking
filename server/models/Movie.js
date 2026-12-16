@@ -43,5 +43,8 @@ const movieSchema = new mongoose.Schema(
 // pool). Without it every one of those is a full collection scan plus in-memory sort.
 movieSchema.index({ updatedAt: -1, _id: 1 });
 
+movieSchema.index({ title: 1, _id: 1 });
+movieSchema.index({ release_date: 1, _id: 1 });
+
 const Movie = mongoose.model('Movie', movieSchema);
 export default Movie;

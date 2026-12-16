@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import axios from 'axios';
+import { tmdbRequestOptions } from './tmdbConfig.js';
 import mongoose from 'mongoose';
 import Movie from '../models/Movie.js';
 import CatalogBatch from '../models/CatalogBatch.js';
@@ -164,7 +165,8 @@ const createMetrics = () => ({
 const classifyRequestError = (error) => {
     const status = Number(error?.response?.status) || 0;
     const code = String(error?.code || 'UNKNOWN');
-    const timeout = ['ECONNABORTED', 'ETIMEDOUT', 'ECONNRESET', 'ENETRESET'].includes(code);
+    // ERR_CANCELED: the total deadline in tmdbRequestOptions, the only abort signal used here.
+    const timeout = ['ECONNABORTED', 'ETIMEDOUT', 'ECONNRESET', 'ENETRESET', 'ERR_CANCELED'].includes(code);
     return { status, code, retryable: timeout || RETRYABLE_STATUSES.has(status) };
 };
 
@@ -193,7 +195,7 @@ async function requestTmdb(path, params, context) {
             const response = await axios.get(`https://api.themoviedb.org/3${path}`, {
                 headers: { Authorization: `Bearer ${process.env.TMDB_API_KEY}` },
                 params,
-                timeout: Number(process.env.TMDB_TIMEOUT_MS) || 3000,
+                ...tmdbRequestOptions(3000),
             });
             context.metrics.statusCounts[String(response.status || 200)] = (context.metrics.statusCounts[String(response.status || 200)] || 0) + 1;
             return response.data;

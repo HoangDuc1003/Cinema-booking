@@ -7,9 +7,10 @@ import { invalidateMovieCatalog } from './cacheInvalidationService.js';
 import { withDistributedLock } from './lockService.js';
 import { redisKeys, redisTtl } from './redisKeys.js';
 import { getScheduleMovies } from './scheduleMovieService.js';
+import { PUBLIC_MOVIE_SELECT } from './movieService.js';
 import { hashSeed, seededRandom } from './seededRandom.js';
 import { parseCinemaShowDateTime } from './showtimeService.js';
-import { TMDB_LANGUAGE, TMDB_REGION } from './tmdbConfig.js';
+import { TMDB_LANGUAGE, TMDB_REGION, tmdbRequestOptions } from './tmdbConfig.js';
 
 export { TMDB_LANGUAGE, TMDB_REGION };
 export const SCHEDULE_DAYS = 7;
@@ -215,19 +216,16 @@ export const buildGeneratedShows = ({
     return generatedShows.sort((left, right) => left.showDateTime - right.showDateTime);
 };
 
-const closeStaleShows = async ({ showModel, activeMovieIds, now, region }) => {
-    const result = await showModel.updateMany(
-        {
-            source: 'tmdb-now-playing',
-            region,
-            bookingOpen: true,
-            showDateTime: { $gte: now },
-            movie: { $nin: activeMovieIds },
-        },
-        { $set: { bookingOpen: false, scheduleStatus: 'closed' } },
-    );
-    return Number(result?.modifiedCount ?? result?.nModified ?? 0);
-};
+const closeStaleShows = ({ showModel, bookingModel, activeMovieIds, now, region }) => closeUnbooked({
+    showModel,
+    bookingModel,
+    filter: {
+        source: 'tmdb-now-playing',
+        region,
+        showDateTime: { $gte: now },
+        movie: { $nin: activeMovieIds },
+    },
+});
 
 // Generated keys from before on-demand scheduling used a separate `demo-vn:`
 // namespace. Both are ours to supersede; an admin's manual shows never are.
@@ -242,30 +240,46 @@ export const isGeneratedScheduleKey = (value) => /^(?:tmdb|demo)-vn:/.test(Strin
 // to start are left alone too, since the draw never produces those.
 const closeSupersededShows = async ({ showModel, bookingModel, generatedShows, now }) => {
     if (!generatedShows.length || typeof showModel.find !== 'function') return 0;
-    const candidates = await showModel.find({
-        movie: { $in: [...new Set(generatedShows.map((show) => show.movie))] },
-        scheduleKey: {
-            $regex: GENERATED_KEY_PATTERN,
-            $nin: generatedShows.map((show) => show.scheduleKey),
+    return closeUnbooked({
+        showModel,
+        bookingModel,
+        filter: {
+            movie: { $in: [...new Set(generatedShows.map((show) => show.movie))] },
+            scheduleKey: {
+                $regex: GENERATED_KEY_PATTERN,
+                $nin: generatedShows.map((show) => show.scheduleKey),
+            },
+            showDateTime: { $gt: new Date(asDate(now).getTime() + (SCHEDULE_BUFFER_MINUTES * 60 * 1000)) },
         },
-        bookingOpen: true,
-        showDateTime: { $gt: new Date(asDate(now).getTime() + (SCHEDULE_BUFFER_MINUTES * 60 * 1000)) },
-        occupiedSeats: {},
-    }).select('_id').lean();
+    });
+};
+
+const closeUnbooked = async ({ showModel, bookingModel, filter }) => {
+    const eligible = { ...filter, bookingOpen: true, occupiedSeats: {} };
+    const candidates = await showModel.find(eligible).select('_id __v').lean();
     if (!candidates.length) return 0;
 
     const booked = new Set((await bookingModel.distinct('show', {
         show: { $in: candidates.map((show) => show._id) },
+        status: { $nin: ['expired', 'cancelled'] },
     })).map(String));
-    const closable = candidates.map((show) => show._id).filter((id) => !booked.has(String(id)));
-    if (!closable.length) return 0;
-
-    const result = await showModel.updateMany(
-        // Re-checked here so a show that took a seat since the read stays open.
-        { _id: { $in: closable }, bookingOpen: true, occupiedSeats: {} },
-        { $set: { bookingOpen: false, scheduleStatus: 'closed' } },
-    );
-    return Number(result?.modifiedCount ?? result?.nModified ?? 0);
+    // A new hold increments Show.__v in its transaction. Recheck each candidate's
+    // version so even a hold committed after the booking read keeps the show open.
+    const byVersion = new Map();
+    for (const { _id, __v } of candidates) {
+        if (booked.has(String(_id))) continue;
+        if (!byVersion.has(__v)) byVersion.set(__v, []);
+        byVersion.get(__v).push(_id);
+    }
+    let closed = 0;
+    for (const [version, ids] of byVersion) {
+        const result = await showModel.updateMany(
+            { ...eligible, _id: { $in: ids }, __v: version ?? { $exists: false } },
+            { $set: { bookingOpen: false, scheduleStatus: 'closed' } },
+        );
+        closed += Number(result?.modifiedCount ?? result?.nModified ?? 0);
+    }
+    return closed;
 };
 
 const isDuplicateKeyOnly = (error) => {
@@ -336,7 +350,7 @@ const fetchMovieForSchedule = async (movieId, fetcher = axios.get) => {
         `https://api.themoviedb.org/3/movie/${encodeURIComponent(movieId)}`,
         {
             headers: tmdbHeaders(),
-            timeout: Number(process.env.TMDB_TIMEOUT_MS) || 5000,
+            ...tmdbRequestOptions(),
         },
     );
     return toScheduleMovie(data, movieId);
@@ -345,13 +359,38 @@ const fetchMovieForSchedule = async (movieId, fetcher = axios.get) => {
 // Hero and Now Showing movies may not be in the database yet, and shows
 // reference movies by ID. Existing documents are never rewritten here: a Hero
 // entry is a trimmed projection (three genres, no cast) of the stored movie.
-const ensureMoviesExist = async ({ movies, movieModel }) => {
+const ensureMoviesExist = async ({ movies, movieModel, logger }) => {
     const uniqueMovies = [...new Map(
         movies.map((movie) => [toMovieId(movie), movie]).filter(([movieId]) => movieId),
     ).values()];
     if (!uniqueMovies.length) return { created: 0, reused: 0, runtimes: new Map() };
 
-    const result = await movieModel.bulkWrite(uniqueMovies.map((movie) => {
+    // The stored runtime is better than a list entry's missing one, so the
+    // three daily shows are spaced by the real length where it is known.
+    const stored = await movieModel.find({ _id: { $in: uniqueMovies.map(toMovieId) } })
+        .select('_id runtime')
+        .lean();
+    const runtimes = new Map(stored.map((movie) => [String(movie._id), movie.runtime]));
+    // A list entry has no runtime or genre names, and what is stored here is never
+    // rewritten. Tickets and the seat page show it, so look new movies up once.
+    const entries = await Promise.all(uniqueMovies.map(async (movie) => {
+        const movieId = toMovieId(movie);
+        if (runtimes.has(movieId)) return movie;
+        try {
+            const details = await fetchMovieForSchedule(movieId);
+            runtimes.set(movieId, details.runtime);
+            return details;
+        } catch (error) {
+            logger.warn?.(JSON.stringify({
+                event: 'schedule-movie-details-unavailable',
+                movieId,
+                errorCode: error?.code || error?.name || 'UNKNOWN',
+            }));
+            return movie;
+        }
+    }));
+
+    const result = await movieModel.bulkWrite(entries.map((movie) => {
         const movieId = toMovieId(movie);
         const update = toMovieUpdate(movie, movieId);
         return {
@@ -363,15 +402,6 @@ const ensureMoviesExist = async ({ movies, movieModel }) => {
         };
     }), { ordered: false });
 
-    // The stored runtime is better than a list entry's missing one, so the
-    // three daily shows are spaced by the real length where it is known.
-    const runtimes = new Map();
-    if (typeof movieModel.find === 'function') {
-        const stored = await movieModel.find({ _id: { $in: uniqueMovies.map(toMovieId) } })
-            .select('_id runtime')
-            .lean();
-        stored.forEach((movie) => runtimes.set(String(movie._id), movie.runtime));
-    }
     const created = Number(result?.upsertedCount ?? result?.nUpserted ?? 0);
     return { created, reused: Math.max(0, uniqueMovies.length - created), runtimes };
 };
@@ -409,7 +439,8 @@ export const ensureScheduledShowtimes = async ({
 
     return lock(
         redisKeys.scheduledShowtimesLock(normalizedMovieId),
-        { ttlMs: redisTtl.nowPlayingSyncLockMs, waitMs: 0, retryMs: 100 },
+        // Wait for another instance rather than let the caller cache a half-written schedule.
+        { ttlMs: redisTtl.nowPlayingSyncLockMs, waitMs: 2000, retryMs: 100 },
         async () => {
             let movie = await movieModel.findById(normalizedMovieId).lean();
             if (!movie) {
@@ -450,7 +481,7 @@ export const ensureScheduledShowtimes = async ({
 };
 
 /**
- * Daily sync. Schedules exactly the Hero posters and the home Now Showing list,
+ * Scheduled sync. Schedules exactly the Hero posters and the home Now Showing list,
  * and closes future generated shows for every other movie.
  */
 export const syncNowPlayingShows = async ({
@@ -503,7 +534,7 @@ export const syncNowPlayingShows = async ({
                 return summary;
             }
             if (typeof showModel.init === 'function') await showModel.init();
-            const movieStats = await ensureMoviesExist({ movies: scheduleMovies, movieModel });
+            const movieStats = await ensureMoviesExist({ movies: scheduleMovies, movieModel, logger });
             const scheduleMovieIds = scheduleMovies.map(toMovieId);
 
             // With one source down the set is missing movies that are still on the
@@ -511,6 +542,7 @@ export const syncNowPlayingShows = async ({
             const showsClosed = schedule.complete
                 ? await closeStaleShows({
                     showModel,
+                    bookingModel,
                     activeMovieIds: scheduleMovieIds,
                     now: nowDate,
                     region: normalizedRegion,
@@ -582,7 +614,7 @@ export const getBookableNowShowingMovies = async ({
         region: normalizedRegion,
         bookingOpen: true,
     })
-        .populate('movie')
+        .populate({ path: 'movie', select: PUBLIC_MOVIE_SELECT })
         .sort({ showDateTime: 1 })
         .lean();
 

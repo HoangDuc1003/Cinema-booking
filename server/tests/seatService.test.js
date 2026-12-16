@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculateBookingAmount, canExtendHold, normalizeSeats } from '../services/seatService.js';
+import { calculateBookingAmount, canExtendHold, normalizeSeats, occupiedSeatSet } from '../services/seatService.js';
 
 test('normalizeSeats normalizes, sorts, and rejects duplicates', () => {
     assert.deepEqual(normalizeSeats(['j10', 'A2', 'c1']), ['A2', 'C1', 'J10']);
@@ -11,6 +11,12 @@ test('normalizeSeats treats zero-padded seats as the same seat', () => {
     assert.deepEqual(normalizeSeats(['A01', 'c09']), ['A1', 'C9']);
     assert.throws(() => normalizeSeats(['A1', 'A01']), /Duplicate seats/);
     assert.throws(() => normalizeSeats(['A00']), /Invalid seat/);
+    assert.throws(() => normalizeSeats([['A1']]), /Invalid seat/);
+});
+
+test('occupiedSeatSet reads old spellings and survives keys outside the layout', () => {
+    assert.deepEqual([...occupiedSeatSet({ occupiedSeats: { A01: 'u', h2: 'u', 'VIP-1': 'u' } })], ['A1', 'H2', 'VIP-1']);
+    assert.equal(occupiedSeatSet({}).size, 0);
 });
 
 test('canExtendHold stops renewals past the total hold limit', () => {

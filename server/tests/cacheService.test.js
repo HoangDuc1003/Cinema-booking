@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { rememberJson } from '../services/cacheService.js';
+import { redisKeys } from '../services/redisKeys.js';
 
 // These run without a REDIS_URL, so every read misses and every write is a no-op.
 // That is exactly the worst case the coalescing guard exists for.
@@ -59,4 +60,11 @@ test('different keys are loaded independently', async () => {
     assert.deepEqual(seen.sort(), ['a', 'b']);
     assert.equal(first.value.name, 'a');
     assert.equal(second.value.name, 'b');
+});
+
+test('long non-English searches never share a cache key', () => {
+    const shared = '千と千尋の神隠しと風の谷のナウシカ';
+    assert.notEqual(redisKeys.tmdbSearch(shared + '一', 1), redisKeys.tmdbSearch(shared + '二', 1));
+    assert.notEqual(redisKeys.tmdbSearch('spider', 1), redisKeys.tmdbSearch('spider', 2));
+    assert.equal(redisKeys.tmdbSearch('Spider', 1), redisKeys.tmdbSearch('spider', 1));
 });

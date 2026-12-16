@@ -3,7 +3,8 @@
 // these response bodies, so their fields stay as they are.
 import Movie from '../models/Movie.js';
 import { LockBusyError } from '../services/lockService.js';
-import { normalizeSeats } from '../services/seatService.js';
+import { sendSuccess, sendFailure as sendApiFailure } from '../core/response.js';
+import { logFailure } from '../core/logger.js';
 import { getClientOrigin } from '../configs/runtimeConfig.js';
 import { AppError } from '../core/errors.js';
 import {
@@ -28,14 +29,13 @@ import { BookingConflictError } from '../services/bookingConflictService.js';
 
 export { isPersistedShowId } from '../services/bookingService.js';
 
-const logStripeSessionFailure = ({ label, error, booking, bookings, amount, origin }) => {
+const logStripeSessionFailure = ({ label, error, booking, bookings, amount }) => {
     console.error(label, {
         bookingId: booking?._id && String(booking._id),
         bookingIds: bookings?.map((item) => String(item._id)),
         amount: amount ?? booking?.amount,
         hasStripeSecret: Boolean(process.env.STRIPE_SECRET_KEY),
         hasClientUrl: Boolean(process.env.CLIENT_URL),
-        origin,
         stripeError: getSafeStripeError(error),
     });
 };
@@ -64,8 +64,7 @@ const getPaymentFailureMessage = ({ error, holdExpiresAt, create = false }) => {
 
 const sendBookingConflict = (res, error) => {
     const existing = error.code === 'EXISTING_PENDING_BOOKING';
-    return res.status(409).json({
-        success: false,
+    return sendApiFailure(res, 409, {
         code: error.code,
         message: error.message,
         existingBookingId: error.bookingId || undefined,
@@ -77,38 +76,39 @@ const sendBookingConflict = (res, error) => {
 
 // Expected failures (AppError) show their own message; anything else gets `fallback`.
 const sendFailure = (res, error, fallback, extra = {}) => {
-    const status = error.statusCode || 500;
-    return res.status(status).json({
-        success: false,
-        code: error.code,
+    const busy = error instanceof LockBusyError;
+    const appError = error instanceof AppError;
+    const status = busy || appError ? error.statusCode : 500;
+    if (status >= 500) logFailure('booking-failed', error, { requestId: res.req?.requestId, status });
+    return sendApiFailure(res, status, {
+        code: busy ? 'BOOKING_BUSY' : appError ? error.code : undefined,
         ...extra,
-        message: error instanceof AppError ? error.message : fallback,
+        message: busy || appError ? error.message : fallback,
     });
 };
 
 export const createBooking = async (req, res) => {
     try {
         const { userId } = req.auth();
-        const seats = normalizeSeats(req.body.selectedSeats);
+        const seats = req.body.selectedSeats;
         const { booking, show } = await holdSeats({ userId, showId: String(req.body.showId || ''), seats });
 
-        let origin;
         try {
             const movie = await Movie.findById(show.movie).select('title').lean();
-            origin = getClientOrigin(req);
+            const origin = getClientOrigin(req);
             const checkout = await createBookingCheckoutSession({ booking, movieTitle: movie?.title, origin, userId });
-            await attachCheckout([booking._id], userId, checkout);
-            return res.status(201).json({
-                success: true,
+            await attachCheckout([booking], userId, checkout);
+            return sendSuccess(res, 201, {
                 bookingId: booking._id,
                 holdExpiresAt: booking.holdExpiresAt,
                 url: checkout.url,
                 message: 'Seats held. Complete payment before the hold expires.',
             });
         } catch (stripeError) {
+            if (stripeError instanceof AppError) throw stripeError;
             // The seats stay held: the user can retry payment from My Bookings.
-            logStripeSessionFailure({ label: '[Stripe session failed]', error: stripeError, booking, origin });
-            return res.status(getPaymentErrorStatus(stripeError)).json(buildPaymentRetryPayload({
+            logStripeSessionFailure({ label: '[Stripe session failed]', error: stripeError, booking });
+            return sendApiFailure(res, getPaymentErrorStatus(stripeError), buildPaymentRetryPayload({
                 booking,
                 error: stripeError,
                 message: getPaymentFailureMessage({ error: stripeError, holdExpiresAt: booking.holdExpiresAt, create: true }),
@@ -116,18 +116,6 @@ export const createBooking = async (req, res) => {
         }
     } catch (error) {
         if (error instanceof BookingConflictError) return sendBookingConflict(res, error);
-        if (error instanceof LockBusyError) {
-            return res.status(409).json({
-                success: false,
-                code: 'BOOKING_BUSY',
-                message: 'This show is processing another booking. Please retry shortly.',
-            });
-        }
-        console.error('[createBooking]', error.message);
-        // normalizeSeats rejects bad seat lists with TypeError/RangeError.
-        if (error instanceof TypeError || error instanceof RangeError) {
-            return res.status(400).json({ success: false, message: error.message });
-        }
         return sendFailure(res, error, 'Unable to create the booking.');
     }
 };
@@ -135,9 +123,9 @@ export const createBooking = async (req, res) => {
 export const getOccupiedSeats = async (req, res) => {
     try {
         const result = await getSeatMap(String(req.params.showId || ''));
-        res.set('X-Cache', result.cache).json({ success: true, occupiedSeats: result.value });
+        res.set('X-Cache', result.cache);
+        return sendSuccess(res, 200, { occupiedSeats: result.value });
     } catch (error) {
-        console.error('[getOccupiedSeats]', error.message);
         return sendFailure(res, error, 'Unable to load the seat map.');
     }
 };
@@ -146,10 +134,9 @@ export const getUserBookings = async (req, res) => {
     try {
         const { userId } = req.auth();
         const page = await listUserBookings({ userId, query: req.validatedQuery || { page: 1, limit: 20 } });
-        return res.json({ success: true, ...page });
+        return sendSuccess(res, 200, page);
     } catch (error) {
-        console.error('[getUserBookings]', error.message);
-        return res.status(500).json({ success: false, message: 'Unable to load bookings.' });
+        return sendFailure(res, error, 'Unable to load bookings.');
     }
 };
 
@@ -162,32 +149,30 @@ export const payNowBooking = async (req, res) => {
             bookingId: req.body.bookingId,
             onFound: (found) => { booking = found; },
         });
-        let origin;
         try {
-            origin = getClientOrigin(req);
+            const origin = getClientOrigin(req);
             const checkout = await createBookingCheckoutSession({
                 booking,
                 movieTitle: booking.show?.movie?.title,
                 origin,
                 userId,
             });
-            await attachCheckout([booking._id], userId, checkout);
-            return res.json({
-                success: true,
+            await attachCheckout([booking], userId, checkout);
+            return sendSuccess(res, 200, {
                 bookingId: booking._id,
                 holdExpiresAt: booking.holdExpiresAt,
                 url: checkout.url,
             });
         } catch (paymentError) {
-            logStripeSessionFailure({ label: '[Pay-now Stripe session failed]', error: paymentError, booking, origin });
-            return res.status(getPaymentErrorStatus(paymentError)).json(buildPaymentRetryPayload({
+            if (paymentError instanceof AppError) throw paymentError;
+            logStripeSessionFailure({ label: '[Pay-now Stripe session failed]', error: paymentError, booking });
+            return sendApiFailure(res, getPaymentErrorStatus(paymentError), buildPaymentRetryPayload({
                 booking,
                 error: paymentError,
                 message: getPaymentFailureMessage({ error: paymentError, holdExpiresAt: booking.holdExpiresAt }),
             }));
         }
     } catch (error) {
-        console.error('[payNowBooking]', error.message);
         return sendFailure(res, error, 'Unable to prepare this booking for payment.', {
             bookingId: booking?._id,
             holdExpiresAt: booking?.holdExpiresAt,
@@ -199,10 +184,8 @@ export const deleteBooking = async (req, res) => {
     try {
         const { userId } = req.auth();
         await cancelBooking({ userId, bookingId: req.params.id });
-        return res.json({ success: true, message: 'Booking cancelled and seats released.' });
+        return sendSuccess(res, 200, { message: 'Booking cancelled and seats released.' });
     } catch (error) {
-        console.error('[deleteBooking]', error.message);
-        if (error instanceof LockBusyError) return res.status(409).json({ success: false, message: error.message });
         return sendFailure(res, error, 'Unable to cancel the booking.');
     }
 };
@@ -214,22 +197,20 @@ export const payAllBookings = async (req, res) => {
         payable = await prepareBatchPayment({ userId });
         const bookingIds = payable.map((booking) => booking._id);
         const holdExpiresAt = earliestHoldExpiry(payable);
-        let origin;
         try {
-            origin = getClientOrigin(req);
+            const origin = getClientOrigin(req);
             const checkout = await createBatchCheckoutSession({ bookings: payable, origin, userId });
-            await attachCheckout(bookingIds, userId, checkout);
-            return res.json({ success: true, bookingIds, holdExpiresAt, url: checkout.url });
+            await attachCheckout(payable, userId, checkout);
+            return sendSuccess(res, 200, { bookingIds, holdExpiresAt, url: checkout.url });
         } catch (paymentError) {
+            if (paymentError instanceof AppError) throw paymentError;
             logStripeSessionFailure({
                 label: '[Pay-all Stripe session failed]',
                 error: paymentError,
                 bookings: payable,
                 amount: payable.reduce((sum, booking) => sum + Number(booking.amount), 0),
-                origin,
             });
-            return res.status(getPaymentErrorStatus(paymentError)).json({
-                success: false,
+            return sendApiFailure(res, getPaymentErrorStatus(paymentError), {
                 code: getPaymentErrorCode(paymentError),
                 bookingIds,
                 holdExpiresAt,
@@ -239,7 +220,6 @@ export const payAllBookings = async (req, res) => {
             });
         }
     } catch (error) {
-        console.error('[payAllBookings]', error.message);
         return sendFailure(res, error, 'Unable to prepare bookings for payment.', {
             bookingIds: payable.map((booking) => booking._id),
         });

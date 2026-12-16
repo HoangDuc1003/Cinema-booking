@@ -1,4 +1,5 @@
 import { createClient } from 'redis';
+import { logFailure } from '../core/logger.js';
 
 const state = globalThis.__nitroCineRedisState || {
     client: null,
@@ -83,7 +84,7 @@ const createRedisClient = () => {
 
     client.on('error', (error) => {
         state.lastError = error;
-        console.error('[Redis] Client error:', error.message);
+        logFailure('redis-client-error', error);
     });
 
     client.on('ready', () => {

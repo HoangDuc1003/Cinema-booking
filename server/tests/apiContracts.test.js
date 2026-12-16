@@ -39,6 +39,8 @@ test('movieId accepts numbers and numeric strings only', () => {
     assert.equal(movieId.parse(550), '550');
     assert.equal(movieId.parse('550'), '550');
     assert.equal(movieId.safeParse('550?x=1').success, false);
+    assert.equal(movieId.safeParse(0).success, false);
+    assert.equal(movieId.safeParse('00550').success, false);
 });
 
 test('error handler sends AppError details, and its 5xx message', () => {
