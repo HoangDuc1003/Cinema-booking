@@ -1,42 +1,19 @@
-import React, { useEffect, useState } from 'react'
+import React from 'react'
 import useEdgeSwipeGuard from '../../hooks/useEdgeSwipeGuard';
 import Loading from '../../components/Loading';
 import Title from '../../components/admin/Title';
 import { dateFormat } from '../../lib/dateFormat'; 
 import BlurCircle from '../../components/BlurCircle';
-import { useAppContext } from '../../context/AppContext';
-import toast from 'react-hot-toast'
+import LoadMoreButton from '../../components/LoadMoreButton';
+import usePagedList from '../../hooks/usePagedList';
 
 const ListBookings = () => {
   // Wide table/poster row: a swipe at either end must not go back/forward in history.
   const guardScroller = useEdgeSwipeGuard();
-  const {axios,getToken,user} = useAppContext();
   const currency = import.meta.env.VITE_CURRENCY
-  const [bookings, setBookings] = useState([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const { items: bookings, isLoading, loadMore } = usePagedList('/api/admin/all-bookings', 'bookings');
 
-  const getAllBookings = async () => {
-    try {
-      const { data } = await axios.get('/api/admin/all-bookings',{
-        headers: {Authorization: `Bearer ${await getToken()}` }
-      })
-      setBookings(data.bookings);
-      setIsLoading(false);
-    } catch (error) {
-      toast.error(error.message);
-      setIsLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if(user){
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      getAllBookings();
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  },[user]);
-
-  return !isLoading ? (
+  return !isLoading || bookings.length ? (
     <>
       <Title text1="List " text2="Bookings" />
       <div className='relative flex flex-wrap gap-4 mt-6'>
@@ -54,6 +31,7 @@ const ListBookings = () => {
               <th className='p-2 font-medium'> Show Time</th>
               <th className='p-2 font-medium'>Seats</th>
               <th className='p-2 font-medium'>Amount</th>
+              <th className='p-2 font-medium'>Status</th>
             </tr>
           </thead>
 
@@ -65,11 +43,13 @@ const ListBookings = () => {
                 <td className="p-2">{dateFormat(item.show.showDateTime)}</td>
                 <td className="p-2">{item.bookedSeats.join(", ")}</td> 
                 <td className="p-2">{currency}{item.amount}</td>
+                <td className="p-2 capitalize">{item.status || (item.isPaid ? 'paid' : 'pending')}</td>
               </tr>
             ))}
           </tbody>
 
         </table>
+        <LoadMoreButton onClick={loadMore} disabled={isLoading} />
       </div>
     </div>
     </>

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { Readable, Writable } from 'node:stream';
+import { setImmediate } from 'node:timers';
 import handleClerkProxy from '../api/clerk-proxy.js';
 
 const createRequest = ({ method = 'GET', url, headers = {}, body = '' }) => {
@@ -102,6 +103,63 @@ test('Clerk proxy fails closed when its server-only secret is missing', async ()
 
   assert.equal(response.statusCode, 500);
   assert.equal(response.getBody(), '{"error":"CLERK_PROXY_NOT_CONFIGURED"}');
+});
+
+test('Clerk proxy refuses an insecure upstream and unsafe redirects', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    assert.equal(options.redirect, 'manual');
+    assert.ok(options.signal instanceof AbortSignal);
+    return new Response(null, { status: 302, headers: { location: 'javascript:invalid' } });
+  });
+  for (const CLERK_FAPI of ['http://example.test', 'https://frontend-api.clerk.dev']) {
+    const req = createRequest({ url: '/api/clerk-proxy', headers: { host: 'nitrocine.vercel.app' } });
+    const res = createResponse();
+    await handleClerkProxy(req, res, { CLERK_SECRET_KEY: 'fixture', CLERK_FAPI });
+    assert.equal(res.statusCode, 502);
+    assert.equal(res.headers.location, undefined);
+  }
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('Clerk proxy limits the wait for Clerk, not a slow download of its response', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(AbortSignal, 'timeout', (ms) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms);
+    return controller.signal;
+  });
+  const env = { CLERK_SECRET_KEY: 'fixture' };
+  const request = () => createRequest({ url: '/api/clerk-proxy', headers: { host: 'nitrocine.vercel.app' } });
+  const settle = () => new Promise((resolve) => { setImmediate(resolve); });
+
+  let body;
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
+    const stream = new ReadableStream({ start(controller) { body = controller; } });
+    signal.addEventListener('abort', () => body.error(signal.reason));
+    return new Response(stream, { headers: { 'content-type': 'text/javascript' } });
+  });
+  const slow = createResponse();
+  const download = handleClerkProxy(request(), slow, env);
+  await settle();
+  body.enqueue(new TextEncoder().encode('first,'));
+  await settle();
+  t.mock.timers.tick(20_000);
+  await settle();
+  if (slow.destroyed) assert.fail('the download was cut off after the headers had been sent');
+  body.enqueue(new TextEncoder().encode('last'));
+  body.close();
+  await download;
+  assert.equal(slow.getBody(), 'first,last');
+
+  fetch.mock.mockImplementation((_url, { signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason));
+  }));
+  const silent = createResponse();
+  const unanswered = handleClerkProxy(request(), silent, env);
+  await settle();
+  t.mock.timers.tick(15_000);
+  await unanswered;
+  assert.equal(silent.statusCode, 502);
 });
 
 test('Clerk proxy drops stale compression headers while preserving JSON, cookies, and redirects', async () => {

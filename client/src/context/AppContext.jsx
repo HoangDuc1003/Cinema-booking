@@ -25,7 +25,7 @@ const tokenWithin = (tokenRequest, ms) => {
 export const AppProvider = ({ children }) => {
   // The admin answer is kept with the user it was checked for, so a pending or
   // stale check is never mistaken for "not an admin" by the route guard below.
-  const [adminCheck, setAdminCheck] = useState({ userId: null, isAdmin: false })
+  const [adminCheck, setAdminCheck] = useState({ userId: null, isAdmin: false, unavailable: '' })
   
   const { user } = useUser()
   const { getToken, isLoaded: authLoaded } = useAuth()
@@ -101,13 +101,18 @@ export const AppProvider = ({ children }) => {
   const fetchIsAdmin = useCallback(async () => {
     if (!userId) return;
     let isAdmin = false;
+    let unavailable = '';
     try {
       const { data } = await api.get('/api/admin/is-admin');
       isAdmin = data?.isAdmin === true;
-    } catch {
+    } catch (error) {
       // A 401/403 is the expected answer for non-admins and is logged by the interceptor.
+      // Anything else (503, 429, offline) says nothing about this user's role.
+      if (![401, 403].includes(error.response?.status)) {
+        unavailable = error.response?.data?.message || 'Admin access cannot be checked right now. Please try again.';
+      }
     }
-    setAdminCheck({ userId, isAdmin });
+    setAdminCheck({ userId, isAdmin, unavailable });
   }, [userId]);
 
   useEffect(() => {
@@ -147,9 +152,9 @@ export const AppProvider = ({ children }) => {
   useEffect(() => {
     if (onAdminRoute && adminChecked && !isAdmin) {
       navigate('/');
-      toast.error("You are not authorized to access the admin dashboard");
+      toast.error(adminCheck.unavailable || "You are not authorized to access the admin dashboard");
     }
-  }, [onAdminRoute, adminChecked, isAdmin, navigate]);
+  }, [onAdminRoute, adminChecked, isAdmin, adminCheck.unavailable, navigate]);
 
   // Memoised so navigating (which re-renders this provider) does not re-render every consumer.
   const value = useMemo(() => ({

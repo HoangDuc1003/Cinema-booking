@@ -10,6 +10,7 @@ import isoTimeFormat from '../lib/isoTimeFormat'
 import { fetchMovieShowtimes } from '../services/tmdb'
 import { getTmdbImageUrl } from '../components/hero/heroImages'
 import { CURRENCY, formatPrice } from '../lib/formatPrice'
+import { checkoutUrl } from '../lib/checkoutUrl'
 import useEdgeSwipeGuard from '../hooks/useEdgeSwipeGuard'
 
 const sameSeatSet = (left, right) => {
@@ -187,8 +188,12 @@ const SeatLayout = () => {
       setIsBooking(true)
       const { data } = await axios.post('/api/booking/create', payload);
       if (data.success && data.url) {
+        const url = checkoutUrl(data.url)
         toast.success('Seats held. Redirecting to payment...')
-        window.location.assign(data.url)
+        window.location.assign(url)
+        // Stay busy while the browser leaves: a second request would find these
+        // seats held by this booking and pull the customer away from Stripe.
+        return
       } else if (data.success) {
         navigate('/my-bookings')
         scrollTo(0, 0)
@@ -206,10 +211,16 @@ const SeatLayout = () => {
       } else {
         toast.error(paymentState?.message || error.message || 'Failed to book tickets')
       }
-    } finally {
-      setIsBooking(false)
     }
+    setIsBooking(false)
   }
+
+  // Back from Stripe: the back cache restores this page still busy.
+  useEffect(() => {
+    const onPageShow = (event) => { if (event.persisted) setIsBooking(false) }
+    window.addEventListener('pageshow', onPageShow)
+    return () => window.removeEventListener('pageshow', onPageShow)
+  }, [])
 
   useEffect(() => {
     let mounted = true;
@@ -280,9 +291,10 @@ const SeatLayout = () => {
     return () => { mounted = false }
   }, [selectedTime, showtimeById, fetchOccupiedSeats])
 
-  // REAL-TIME SYNC: Poll persisted seat inventory every 5 seconds.
+  // REAL-TIME SYNC: Poll persisted seat inventory every 5 seconds. Paused while
+  // booking, when the customer's own hold would show up as a taken seat.
   useEffect(() => {
-    if (!selectedTime) return
+    if (!selectedTime || isBooking) return
 
     const showId = showIdOf(selectedTime)
 
@@ -299,6 +311,14 @@ const SeatLayout = () => {
           if (sameSeatSet(prev, occupied)) return prev
           return occupied
         })
+        // A taken seat is disabled, so it could never be deselected by hand.
+        const taken = new Set(occupied)
+        setSelectedSeats(prev => {
+          const free = prev.filter((seat) => !taken.has(seat))
+          if (free.length === prev.length) return prev
+          queueMicrotask(() => toast.error('A seat you chose is no longer available', { id: 'seat-feedback', icon: '🚫', style: SEAT_TOAST_STYLE }))
+          return free
+        })
       }
 
       setTimeout(() => { if (mounted) setIsSyncing(false) }, 800)
@@ -308,7 +328,7 @@ const SeatLayout = () => {
       mounted = false
       clearInterval(interval)
     }
-  }, [selectedTime, fetchOccupiedSeats])
+  }, [selectedTime, isBooking, fetchOccupiedSeats])
 
   // Selecting a seat answers on the seat itself and in the checkout bar, so
   // only problems raise a toast. They share one id: a burst of taps replaces
@@ -320,10 +340,6 @@ const SeatLayout = () => {
 
     if (showPrice === 0) {
       return toast.error('Loading seat price, please wait...', { id: 'seat-feedback', icon: '💰', style: SEAT_TOAST_STYLE })
-    }
-
-    if (occupiedSeatSet.has(seatId)) {
-      return toast.error('This seat is already taken', { id: 'seat-feedback', icon: '🚫', style: { ...SEAT_TOAST_STYLE, border: '1px solid #ef4444' } })
     }
 
     // FIX: Determine action BEFORE setState to avoid side-effects inside updater.

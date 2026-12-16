@@ -32,7 +32,7 @@ const Dashboard = () => {
     },
     {
       title: "Active Shows",
-      value: dashboardData.activeShows.length || "0",
+      value: dashboardData.totalActiveShows ?? dashboardData.activeShows.length,
       icon: PlaySquareIcon
     },
     {

@@ -1,42 +1,19 @@
-import React, { useEffect, useState } from 'react'
+import React from 'react'
 import useEdgeSwipeGuard from '../../hooks/useEdgeSwipeGuard';
 import Loading from '../../components/Loading';
 import Title from '../../components/admin/Title';
 import { dateFormat } from '../../lib/dateFormat';
 import BlurCircle from '../../components/BlurCircle';
-import { useAppContext } from '../../context/AppContext';
-import toast from 'react-hot-toast'
+import LoadMoreButton from '../../components/LoadMoreButton';
+import usePagedList from '../../hooks/usePagedList';
 
 const ListShows = () => {
   // Wide table/poster row: a swipe at either end must not go back/forward in history.
   const guardScroller = useEdgeSwipeGuard();
   const currency = import.meta.env.VITE_CURRENCY
-  const {axios,getToken,user} = useAppContext();
-  const [shows, setShows] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const { items: shows, isLoading, loadMore } = usePagedList('/api/admin/all-shows', 'shows');
 
-  const getAllShows = async () => {
-    try {
-      const { data } = await axios.get('/api/admin/all-shows',{
-        headers: {Authorization: `Bearer ${await getToken()}` }
-      })
-      setShows(data.shows);
-      setLoading(false);
-    } catch (error) { 
-      toast.error(error.message);
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    if (user) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      getAllShows();
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  },[user])
-
-  return !loading ? (
+  return !isLoading || shows.length ? (
     <>
       <Title text1="List " text2="Shows" />
       <div className='relative flex flex-wrap gap-4 mt-6'>
@@ -65,6 +42,7 @@ const ListShows = () => {
             ))}
           </tbody>
         </table>
+        <LoadMoreButton onClick={loadMore} disabled={isLoading} />
       </div>
       </div>
     </>

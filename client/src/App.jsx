@@ -1,6 +1,6 @@
 import React, { Suspense, lazy } from 'react'
 import Navbar from './components/Navbar'
-import { Route, Routes, useLocation } from 'react-router-dom'
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { SignIn } from '@clerk/react';
 import { Toaster } from 'react-hot-toast'
 import Footer from './components/Footer'
@@ -35,7 +35,8 @@ const AppRoutes = ({ includeAdmin = false, user = null }) => (
     <Route path='/movies' element={<ErrorBoundary><Movies /></ErrorBoundary>} />
     <Route path='/movies/:id' element={<ErrorBoundary><MovieDetails /></ErrorBoundary>} />
     <Route path='/my-bookings' element={<ErrorBoundary><MyBookings /></ErrorBoundary>} />
-    <Route path='/loading/:nextUrl' element={<ErrorBoundary><Loading /></ErrorBoundary>} />
+    {/* Stripe returns here after payment, once our webhook has answered. Fixed target: never navigate to the URL's text. */}
+    <Route path='/loading/*' element={<Navigate to='/my-bookings' replace />} />
     <Route path='/favorite' element={<ErrorBoundary><Favorite /></ErrorBoundary>} />
     <Route path='/releases' element={<ErrorBoundary><Release /></ErrorBoundary>} />
     <Route path='/theater' element={<ErrorBoundary><Theater /></ErrorBoundary>} />

@@ -5,17 +5,25 @@ import AnimatedCard from '../components/AnimatedCard'
 import timeFormat from '../lib/timeFormat'
 import { dateFormat } from '../lib/dateFormat'
 import { useAppContext } from '../context/AppContext'
-import { Ticket, Clock, MapPin, CreditCard, Trash2 } from 'lucide-react'
+import { Ticket, Clock, MapPin, CreditCard, RefreshCw, Trash2 } from 'lucide-react'
 import toast from 'react-hot-toast'
 import MovieGrid from '../components/MovieGrid'
+import LoadMoreButton from '../components/LoadMoreButton'
+import usePagedList from '../hooks/usePagedList'
 import { fetchPopularMovies } from '../services/tmdb'
 import { CURRENCY as currency, formatPrice } from '../lib/formatPrice'
+import { checkoutUrl } from '../lib/checkoutUrl'
+
+// The booking expired, was paid or changed on the server, so the list on screen is out of date.
+const STALE_STATUSES = [404, 409, 410]
 
 const MyBookings = () => {
-  const [bookings, setBookings] = useState([])
+  const { items: bookings, setItems: setBookings, isLoading, error, reload, loadMore } = usePagedList('/api/booking/my-bookings', 'bookings')
   const [suggestions, setSuggestions] = useState([])
-  const [isLoading, setIsLoading] = useState(true)
-  const { user, axios } = useAppContext();
+  // One payment or delete at a time. A second pay request expires the Stripe
+  // session the first one returned, which the browser may already be opening.
+  const [isBusy, setIsBusy] = useState(false)
+  const { axios } = useAppContext();
 
   const getImageUrl = (path) => {
     if (!path) return '';
@@ -23,25 +31,25 @@ const MyBookings = () => {
     return `https://image.tmdb.org/t/p/w500${path}`;
   };
 
-  // Fetch bookings and suggestions on mount
+  // Fetch suggestions on mount
   useEffect(() => {
     let mounted = true;
     fetchPopularMovies().then(data => {
       if (mounted) setSuggestions(Array.isArray(data) ? data.slice(0, 4) : []);
     }).catch(() => {});
-
-    const loadBookings = async () => {
-      if (!user) { setIsLoading(false); return; }
-      try {
-        // Newest 100; the server pages longer histories.
-        const { data } = await axios.get('/api/booking/my-bookings', { params: { limit: 100 } });
-        if (mounted && data.success) setBookings(data.bookings || []);
-      } catch { /* backend unavailable */ }
-      finally { if (mounted) setIsLoading(false); }
-    };
-    loadBookings();
     return () => { mounted = false; };
-  }, [user, axios]);
+  }, []);
+
+  // Back from Stripe: the back cache restores this page still busy, with old statuses.
+  useEffect(() => {
+    const onPageShow = (event) => {
+      if (!event.persisted) return
+      setIsBusy(false)
+      reload()
+    }
+    window.addEventListener('pageshow', onPageShow)
+    return () => window.removeEventListener('pageshow', onPageShow)
+  }, [reload]);
 
   // Sort newest first
   const sortedBookings = useMemo(() => {
@@ -50,23 +58,26 @@ const MyBookings = () => {
 
   // Calculate unpaid totals
   const unpaidBookings = useMemo(() => sortedBookings.filter((booking) => {
-    if (booking.isPaid || booking.status === 'expired') return false
+    if (booking.isPaid || booking.status === 'expired' || booking.status === 'cancelled') return false
     return !booking.holdExpiresAt || new Date(booking.holdExpiresAt) > new Date()
   }), [sortedBookings]);
   const totalAmount = useMemo(() => unpaidBookings.reduce((sum, b) => sum + Number(b.amount || 0), 0), [unpaidBookings]);
 
   // Pay Now → create Stripe session and redirect to checkout
+  // `isBusy` is only cleared on failure: on success the browser is leaving the page.
   const handlePayNow = useCallback(async (item) => {
+    setIsBusy(true)
     const toastId = toast.loading('Redirecting to payment...', {
       style: { background: '#1a1a1a', color: '#fff', border: '1px solid #333' }
     });
     try {
       const { data } = await axios.post('/api/booking/pay-now', { bookingId: item._id });
       if (data.success) {
+        window.location.assign(checkoutUrl(data.url));
         toast.dismiss(toastId);
-        window.location.href = data.url;
       } else {
         toast.error(data.message || 'Payment failed', { id: toastId });
+        setIsBusy(false)
       }
     } catch (error) {
       const paymentState = error.response?.data
@@ -78,11 +89,14 @@ const MyBookings = () => {
         )))
       }
       toast.error(paymentState?.message || error.message || 'Payment error', { id: toastId });
+      setIsBusy(false)
+      if (STALE_STATUSES.includes(error.response?.status)) reload()
     }
-  }, [axios]);
+  }, [axios, setBookings, reload]);
 
   // Delete unpaid booking
   const handleDelete = useCallback(async (id) => {
+    setIsBusy(true)
     const toastId = toast.loading('Deleting booking...', {
       style: { background: '#1a1a1a', color: '#fff', border: '1px solid #333' }
     });
@@ -90,28 +104,35 @@ const MyBookings = () => {
       const { data } = await axios.delete(`/api/booking/${id}`);
       if (data.success) {
         toast.success('Booking deleted', { id: toastId });
-        setBookings(prev => prev.filter(b => b._id !== id));
+        // With pages still to load, the server's pages have shifted by one row.
+        if (loadMore) reload()
+        else setBookings(prev => prev.filter(b => b._id !== id));
       } else {
         toast.error(data.message || 'Failed to delete', { id: toastId });
       }
     } catch (error) {
       toast.error(error.response?.data?.message || error.message || 'Error deleting booking', { id: toastId });
+      if (STALE_STATUSES.includes(error.response?.status)) reload()
+    } finally {
+      setIsBusy(false)
     }
-  }, [axios]);
+  }, [axios, setBookings, reload, loadMore]);
 
   // Pay All
   const handlePayAll = useCallback(async () => {
     if (!unpaidBookings.length) return;
+    setIsBusy(true)
     const toastId = toast.loading('Processing payment...', {
       style: { background: '#1a1a1a', color: '#fff', border: '1px solid #333' }
     });
     try {
       const { data } = await axios.post('/api/booking/pay-all', {});
       if (data.success) {
+        window.location.assign(checkoutUrl(data.url));
         toast.dismiss(toastId);
-        window.location.href = data.url;
       } else {
         toast.error(data.message || 'Payment failed', { id: toastId });
+        setIsBusy(false)
       }
     } catch (error) {
       const paymentState = error.response?.data
@@ -124,8 +145,10 @@ const MyBookings = () => {
         )))
       }
       toast.error(paymentState?.message || error.message || 'Payment error', { id: toastId });
+      setIsBusy(false)
+      if (STALE_STATUSES.includes(error.response?.status)) reload()
     }
-  }, [axios, unpaidBookings]);
+  }, [axios, unpaidBookings, setBookings, reload]);
 
   if (isLoading && !sortedBookings.length) return <Loading message="Loading your bookings..." />;
 
@@ -147,6 +170,7 @@ const MyBookings = () => {
             {sortedBookings.map((item, index) => {
             const posterUrl = getImageUrl(item.show?.movie?.poster_path);
             const isPaid = item.isPaid;
+            const isCancelled = item.status === 'cancelled';
             const isExpired = !isPaid && (
               item.status === 'expired'
               || (item.holdExpiresAt && new Date(item.holdExpiresAt) <= new Date())
@@ -190,10 +214,10 @@ const MyBookings = () => {
                             rounded-md text-green-400 text-[9px] font-bold uppercase backdrop-blur-sm">
                             ✓ Paid
                           </span>
-                        ) : isExpired ? (
+                        ) : isExpired || isCancelled ? (
                           <span className="px-1.5 py-0.5 bg-black/60 border border-gray-500/50
                             rounded-md text-gray-400 text-[9px] font-bold uppercase backdrop-blur-sm">
-                            Expired
+                            {isCancelled ? 'Cancelled' : 'Expired'}
                           </span>
                         ) : (
                           <span className="px-1.5 py-0.5 bg-black/60 border border-orange-500/50
@@ -250,12 +274,13 @@ const MyBookings = () => {
                         {item.show?.showDateTime ? dateFormat(item.show.showDateTime) : 'Date N/A'}
                       </p>
                       <div className="flex items-center gap-1.5 sm:gap-2">
-                        {!isPaid && (
+                        {!isPaid && !isCancelled && (
                           <>
                             {!isExpired && (
                               <button
                                 onClick={() => handlePayNow(item)}
-                                className="min-h-9 px-2.5 sm:px-3 py-1 sm:py-1.5 bg-gradient-to-r from-[#F84565] to-[#D63854]
+                                disabled={isBusy}
+                                className="min-h-9 disabled:opacity-60 disabled:cursor-not-allowed px-2.5 sm:px-3 py-1 sm:py-1.5 bg-gradient-to-r from-[#F84565] to-[#D63854]
                                   hover:from-[#D63854] hover:to-[#F84565] text-white font-semibold rounded-lg
                                   shadow-md shadow-[#F84565]/25 hover:shadow-[#F84565]/50
                                   hover:scale-105 active:scale-95 transition-all duration-300 text-[10px] sm:text-[11px] whitespace-nowrap"
@@ -265,7 +290,8 @@ const MyBookings = () => {
                             )}
                             <button
                               onClick={() => handleDelete(item._id)}
-                              className="grid h-9 w-9 place-items-center bg-black/40 hover:bg-red-500/20 text-gray-400 hover:text-red-500 rounded-lg border border-white/5 hover:border-red-500/30 transition-colors duration-300 tap-press"
+                              disabled={isBusy}
+                              className="disabled:opacity-60 disabled:cursor-not-allowed grid h-9 w-9 place-items-center bg-black/40 hover:bg-red-500/20 text-gray-400 hover:text-red-500 rounded-lg border border-white/5 hover:border-red-500/30 transition-colors duration-300 tap-press"
                               title="Delete booking"
                               aria-label="Delete booking"
                             >
@@ -281,6 +307,7 @@ const MyBookings = () => {
               </AnimatedCard>
             );
           })}
+            <LoadMoreButton onClick={loadMore} disabled={isLoading} />
           </div>
 
           {/* Right Sidebar - Total Invoice */}
@@ -315,7 +342,8 @@ const MyBookings = () => {
 
                 <button
                   onClick={handlePayAll}
-                  className="w-full py-3.5 bg-gradient-to-r from-primary to-purple-600 
+                  disabled={isBusy}
+                  className="disabled:opacity-60 disabled:cursor-not-allowed w-full py-3.5 bg-gradient-to-r from-primary to-purple-600
                     hover:from-purple-600 hover:to-primary text-white font-bold rounded-xl
                     shadow-lg shadow-primary/25 hover:shadow-primary/40 
                     transition-all duration-300 hover:-translate-y-1 active:translate-y-0"
@@ -325,6 +353,15 @@ const MyBookings = () => {
               </div>
             </div>
           )}
+        </div>
+      ) : error ? (
+        <div className="catalog-state-panel relative z-10" role="alert">
+          <h2>We could not load your bookings</h2>
+          <p>{error}</p>
+          <button type="button" className="catalog-state-panel__button" onClick={reload}>
+            <RefreshCw aria-hidden="true" />
+            Try again
+          </button>
         </div>
       ) : (
         <div className='relative z-10 mt-20 text-center'>

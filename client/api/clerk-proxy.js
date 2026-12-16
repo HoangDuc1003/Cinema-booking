@@ -1,6 +1,8 @@
 import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
 const CLERK_FAPI_DEFAULT = 'https://frontend-api.clerk.dev';
+const UPSTREAM_TIMEOUT_MS = 15_000;
 const BODYLESS_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const HOP_BY_HOP_HEADERS = new Set([
     'connection',
@@ -60,6 +62,7 @@ const getProxyUrl = (req, env) => {
 
 const getUpstreamUrl = (req, env) => {
     const fapi = new URL(String(env.CLERK_FAPI || CLERK_FAPI_DEFAULT).trim());
+    if (fapi.protocol !== 'https:' || fapi.username || fapi.password) throw new Error('Invalid Clerk URL');
     const requestUrl = getRequestUrl(req);
     const query = new URLSearchParams(requestUrl.search);
     query.delete('_clerk_path');
@@ -86,18 +89,16 @@ const getForwardHeaders = (req, proxyUrl, secretKey) => {
 };
 
 const rewriteRedirect = (location, upstreamUrl, proxyUrl) => {
-    try {
-        const target = new URL(location, upstreamUrl);
-        if (target.origin !== upstreamUrl.origin) return location;
-
-        const proxy = new URL(proxyUrl);
-        proxy.pathname = `${proxy.pathname.replace(/\/$/, '')}${target.pathname}`;
-        proxy.search = target.search;
-        proxy.hash = target.hash;
-        return proxy.toString();
-    } catch {
-        return location;
-    }
+    const target = new URL(location, upstreamUrl);
+    if (target.protocol !== 'https:' || target.username || target.password) throw new Error('Invalid redirect');
+    // Preserve external HTTPS identity provider flows, e.g. Google sign-in.
+    if (target.origin !== upstreamUrl.origin) return target.href;
+    const proxy = new URL(proxyUrl);
+    if (proxy.protocol !== 'https:' || proxy.username || proxy.password) throw new Error('Invalid proxy URL');
+    proxy.pathname = proxy.pathname.replace(/\/$/, '') + target.pathname;
+    proxy.search = target.search;
+    proxy.hash = target.hash;
+    return proxy.toString();
 };
 
 const copyResponseHeaders = (res, upstream, upstreamUrl, proxyUrl) => {
@@ -128,6 +129,10 @@ export const handleClerkProxy = async (req, res, env = globalThis.process?.env |
         return;
     }
 
+    // Bounds the wait for Clerk to answer. It must not cover the body: a slow
+    // phone can take longer than this to download clerk-js, and sign-in needs it.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
     try {
         const upstreamUrl = getUpstreamUrl(req, env);
         const proxyUrl = getProxyUrl(req, env);
@@ -137,9 +142,11 @@ export const handleClerkProxy = async (req, res, env = globalThis.process?.env |
             method,
             headers: getForwardHeaders(req, proxyUrl, secretKey),
             body,
+            signal: controller.signal,
             redirect: 'manual',
             ...(body ? { duplex: 'half' } : {}),
         });
+        clearTimeout(timer);
 
         res.statusCode = upstream.status;
         copyResponseHeaders(res, upstream, upstreamUrl, proxyUrl);
@@ -147,11 +154,14 @@ export const handleClerkProxy = async (req, res, env = globalThis.process?.env |
             res.end();
             return;
         }
-        Readable.fromWeb(upstream.body).pipe(res);
+        await pipeline(Readable.fromWeb(upstream.body), res);
     } catch {
+        if (res.headersSent || res.destroyed) return;
         res.statusCode = 502;
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify({ error: 'CLERK_PROXY_UPSTREAM_ERROR' }));
+    } finally {
+        clearTimeout(timer);
     }
 };
 
