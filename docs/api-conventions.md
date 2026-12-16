@@ -1,10 +1,14 @@
 # API conventions
 
-Paths stay under `/api/...` as before; these rules apply to every endpoint.
+New clients use `/api/v1`. The unversioned `/api/...` paths keep their shapes for the current web client. `GET /api/v1/openapi.json` describes every v1 endpoint and is generated from the routes and their zod schemas.
+
+## Envelope
+
+Every v1 response is `{ success: true, data, meta }` or `{ success: false, error: { code, message, details? }, meta }`, where `meta` holds `requestId` and `timestamp`. Lists return `data.items` and `data.pagination`. `POST /api/v1/bookings` accepts an `Idempotency-Key` header: a retry answers 200 with the original booking. Types are in `server/core/contracts.ts`.
 
 ## Errors
 
-Every error is JSON with a stable `code`. Clients branch on `code`, never on `message`.
+Every error is JSON with a stable `code`. Clients branch on `code`, never on `message`. Unversioned paths put the fields at the top level:
 
 ```json
 { "success": false, "code": "VALIDATION_ERROR", "message": "The request is invalid.",
@@ -27,7 +31,7 @@ Every error is JSON with a stable `code`. Clients branch on `code`, never on `me
 
 ## Validation
 
-Routes declare zod schemas for `params`, `query` and `body` (`server/middleware/validate.js`). Parsed values replace the raw ones, unknown body keys are dropped, and objects such as `{ "$ne": null }` are rejected before any database query.
+Routes declare zod schemas for `params`, `query` and `body` (`server/middleware/validate.js`). Parsed values replace the raw ones, unknown keys are refused with a 400, and objects such as `{ "$ne": null }` are rejected before any database query.
 
 ## Pagination
 
@@ -42,12 +46,15 @@ Sorting always ends with `_id`, so pages never overlap.
 
 ## Rate limits
 
-Counted in Redis so every serverless instance shares them. If Redis is down, requests go through and the MongoDB cap on unpaid bookings still holds.
+Counted in Redis so every serverless instance shares them. If Redis is down, each process counts on its own with the same limits, and the MongoDB cap on unpaid bookings still holds.
 
 | Endpoint | Limit | Key |
 |---|---:|---|
+| Everything except health, Stripe and Inngest | 600/min | IP |
 | Booking create, pay, cancel | 10/min | user |
+| Seat availability | 300/min | IP |
 | Movie search | 30/min | IP |
+| Trailer batch | 60/min | IP |
 | Admin writes | 20/min | admin |
 | Catalog refresh | 2/min | admin |
 
@@ -55,7 +62,9 @@ Counted in Redis so every serverless instance shares them. If Redis is down, req
 
 `npm start` (or `npm run dev`) runs `bin/server.js`, which listens on `PORT` and shuts down cleanly on SIGTERM/SIGINT: it stops accepting connections, lets in-flight requests finish, then closes MongoDB and Redis (10-second limit). Vercel imports `api/index.js` and never runs `bin/server.js` (a root-level `server.js` would be taken as the Vercel entry and break the deploy).
 
-Without Clerk keys the public catalog still works and signed-in routes answer `503 AUTH_UNAVAILABLE`.
+Without Clerk keys the public catalog still works and signed-in routes answer `503 AUTH_UNAVAILABLE`. In production a missing or malformed provider variable never stops the boot: its feature answers 503, `/api/health/ready` reports `configuration.valid: false`, and one `runtime-config-invalid` log line lists the variable names.
+
+`npm run typecheck` checks the files listed in `server/tsconfig.json` in strict mode: API contracts, the v1 modules and the payment path. They are JavaScript with JSDoc types, so there is no build step.
 
 ## Local stack and integration tests
 

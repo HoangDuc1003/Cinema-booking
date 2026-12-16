@@ -173,6 +173,16 @@ Cinema-booking/
 | `POST` | `/api/show/add` | Adds shows for a movie (admin only). |
 | `POST` | `/api/show/sync-now-playing` | Regenerates showtimes for featured movies (admin only). |
 
+### API v1
+
+New clients should use `/api/v1`. Every response has the same envelope
+(`success`, `data` or `error`, `meta.requestId`), and lists take
+`page`, `limit` (at most 100), `sortBy` and `sortOrder`. The unversioned routes above
+keep their response shapes for the current web client.
+
+`GET /api/v1/openapi.json` returns the OpenAPI 3.1 document, generated from the
+routes and validation schemas the server runs.
+
 ---
 
 ## 🛠️ Technology Stack
@@ -245,7 +255,7 @@ Start the backend server:
 npm run server
 ```
 
-Run server checks with `npm run lint` and `npm test`. MongoDB must be Atlas/a replica set for
+Run server checks with `npm run lint`, `npm run typecheck` and `npm test`. MongoDB must be Atlas/a replica set for
 transactions. Redis is optional locally. The full variable list is in `server/.env.example`.
 Never commit a real Redis URL or provider secret.
 

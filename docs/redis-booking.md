@@ -19,7 +19,7 @@ The default prefix is `nitrocine:v1`; the `nitrocine` part can be changed with `
 | `{prefix}:cache:cinemas:all` | list of halls/cinemas | 600 seconds |
 | `{prefix}:cache:showtimes:{movieId}` | movie + seven days of showtimes | 120 seconds |
 | `{prefix}:cache:seat-map:{showId}` | array of paid/held seats | 5 seconds |
-| `{prefix}:hold:show:{showId}:seat:{seat}` | ID of the booking holding the seat | 1,800 seconds |
+| `{prefix}:hold:show:{showId}:seat:{seat}` | ID of the booking holding the seat | 1,860 seconds |
 | `{prefix}:lock:booking:{showId}` | random lock token | 10,000 ms |
 | `{prefix}:lock:stripe-event:{eventId}` | random processing token | 30,000 ms |
 | `{prefix}:idempotency:stripe:{eventId}` | `processed` marker | 604,800 seconds |

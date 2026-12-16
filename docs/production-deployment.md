@@ -13,12 +13,11 @@ The liveness endpoint is `GET /api/health`. Readiness is `GET /api/health/ready`
 
 ## Showtime operations
 
-Now Showing is sourced from TMDB `/movie/now_playing` with region `VN` and language `vi-VN`; TMDB supplies movie metadata, not cinema-specific showtimes. NitroCine therefore generates mock showtimes, and only for the movies the home page features: the five Hero posters and the ten Now Showing movies. Each gets three start times a day (09:00 to 23:00, never overlapping) for the next seven Vietnam calendar days. The times are seeded by movie and date, so re-running a sync reuses the same shows instead of adding more.
+Now Showing gets English movie metadata from TMDB for Vietnam. NitroCine generates demo showtimes for the five Hero posters and the ten Now Showing movies. Each gets three start times a day for the next seven Vietnam calendar days. The times are seeded by movie and date so repeated syncs reuse the same shows.
 
-Showtimes appear in two ways:
+Public GET requests read persisted schedules. If the schedule of a Hero or Now Showing movie is incomplete, `GET /api/show/:movieId` also creates its deterministic demo shows. Other movies are never written.
 
-- **On demand.** Opening a featured movie with an incomplete schedule generates it inside the request, so nothing waits for a job after a deploy. Set `DEMO_SHOWTIMES_ENABLED=false` to turn this off.
-- **Daily sync.** The Inngest job runs at 00:05 Vietnam time. It schedules the current featured movies and closes unbooked future shows for movies that are no longer featured. It can also be run by hand from the server project:
+After deployment, sync the Inngest application and check the registered triggers. The showtime job runs at 00:05 and 12:05 Vietnam time after each Hero rotation. Set `DEMO_SHOWTIMES_ENABLED=false` to skip automatic demo generation. To populate an empty deployment immediately or refresh after manual Hero changes, run the following command in the server directory.
 
 ```text
 npm run sync:now-playing

@@ -1,69 +1,55 @@
 # Booking and Stripe payment recovery
 
-## Why a booking can exist before Stripe checkout
+## Inventory and holds
 
-NitroCine reserves inventory in MongoDB before calling Stripe. The booking transaction creates a pending `Booking` and one held `SeatReservation` per seat; Redis mirrors the hold with a TTL. This guarantees that a slow or unavailable payment provider cannot create double booking.
+MongoDB owns seat availability. Each held or confirmed seat has one `SeatReservation`, protected by a unique `(show, seat)` index. The booking transaction checks both reservations and legacy sales in `Show.occupiedSeats`. A payment updates both in the same transaction. Redis mirrors holds with a TTL and caches seat maps. MongoDB enforces the limits even during a Redis outage.
 
-If Stripe session creation fails, the booking remains pending until `holdExpiresAt`. The API returns `retryPayment: true`, `bookingId`, and `/api/booking/pay-now`. The client moves the user to **My Bookings**; it must not call `/api/booking/create` again for the same seats.
+A customer may hold up to five pending bookings with up to eight seats each. Each hold transaction writes that user's `BookingQuota` row before counting live holds. Concurrent attempts on different shows therefore contend for the same quota. A sixth booking receives `429 TOO_MANY_PENDING_BOOKINGS`. Booking writes share a separate limit of ten per user per minute. That limiter returns `429 RATE_LIMIT_EXCEEDED` and a `Retry-After` header.
 
-## Production environment
+## API and retry behavior
 
-Set these variables in the server deployment for Production, Preview when needed, and redeploy:
+- `POST /api/v1/bookings` creates a hold. Supply a unique `Idempotency-Key` per intended booking and reuse it for retries. The same user, show and seats return the existing booking. Changed inputs with the same key produce a conflict.
+- `POST /api/v1/bookings/:id/checkout` and `POST /api/v1/checkout/batch` create Stripe checkout links. Use `POST /api/v1/bookings/:id/cancel` to release an unpaid hold.
+- The existing React client uses `POST /api/booking/create` to create a hold and payment link together. On a Stripe outage the hold survives until `holdExpiresAt`. Use the returned `bookingId` with `POST /api/booking/pay-now` to retry. Rebooking those seats while held returns `EXISTING_PENDING_BOOKING` with the original ID for their owner.
+- `POST /api/booking/pay-all` groups payable bookings into one checkout. A replacement link is published only if every booking still matches the expected hold and previous checkout.
+- Both checkout routes and cancellation expire the previous Stripe session first. A completed session yields `409 PAYMENT_IN_PROGRESS` until settlement. A conflicting change during checkout yields `409 INVALID_BOOKING_STATE`. Refresh My Bookings before retrying.
+- Cancellation preserves a `cancelled` record with `cancelledAt`, releases the seats and removes the entry from My Bookings. A cancelled booking cannot be paid or reinstated.
 
-- `CLIENT_URL`: canonical frontend origin such as `https://nitrocine.vercel.app`; required in production and normalized without a trailing slash.
-- `STRIPE_SECRET_KEY`: Stripe server secret used to create Checkout Sessions.
-- `STRIPE_WEBHOOK_SECRET`: signing secret for `/api/webhooks/stripe`.
-- `REDIS_URL`: Redis connection string for holds, locks, cache, and idempotency.
-- `SEAT_HOLD_TTL_SECONDS`: defaults to 1860 seconds so Stripe's 30-minute minimum checkout expiry has a 60-second safety buffer.
-- `MAX_SEAT_HOLD_SECONDS`: defaults to 7200. Pay Now renews the hold only while the booking is younger than this.
+## Webhooks and refunds
 
-Never put these values in client `VITE_*` variables or commit them to Git.
+Configure Stripe to deliver signed events to `/api/webhooks/stripe`. The server handles `checkout.session.completed`, `checkout.session.async_payment_succeeded` and `payment_intent.succeeded`. It checks the raw signature and requires a paid checkout. It checks the amount, USD currency, customer metadata and attached checkout before issuing tickets. It can still honour a delayed event for a pending or expired booking if its seats are free and, once expired, its show is still open. A cancelled booking, a superseded checkout or a seat sold to somebody else triggers a refund of the unfulfilled portion.
 
-## Health check
+The settlement transaction records the outcome and refund amount in `PaymentSettlement`, keyed by Checkout Session ID. This survives Redis eviction and different event IDs for the same payment. Refunds use provider idempotency keys and account for previous refunds. Failed submissions return an error to Stripe so delivery can retry.
 
-```powershell
-Invoke-RestMethod https://<server-domain>/api/health
-```
+Register the Inngest function `reconcile-booking-refunds` through the existing `/api/inngest` endpoint. Every ten minutes it retries up to five pending refund submissions untouched for at least five minutes. Monitor `payment-unfulfilled`, `payment-refunded` and failed Inngest runs. A `refundSubmittedAt` timestamp indicates submission or a previously observed refund. Verify final settlement with Stripe, including any later failed or cancelled refund.
 
-The response exposes booleans only:
+## Legacy seat migration
 
-```json
-{
-  "dependencies": {
-    "stripe": { "configured": true },
-    "clientUrl": { "configured": true }
-  }
-}
-```
+New writes normalize `A01` to `A1`. Reads check both historical spellings. Before applying changes, take a database backup and pause concurrent booking and payment writes. Set `MONGODB_URI` explicitly for the selected replica set and `REDIS_URL` for its cache. The script does not load a local `.env` file.
 
-## Retry behavior
-
-- `POST /api/booking/create`: returns Stripe `url` on success. If payment setup/provider fails after the hold is committed, returns 400/502/503 plus retry metadata.
-- `POST /api/booking/pay-now`: accepts `bookingId`, extends a valid DB hold, recreates missing Redis hold keys, and creates a new Checkout Session.
-- `POST /api/booking/pay-all`: ignores expired bookings, extends active holds, and creates one Checkout Session with `bookingIds` metadata.
-- A repeated create for the same seats and same user returns `EXISTING_PENDING_BOOKING` and `existingBookingId`; another user's hold remains a normal 409 conflict.
-- A user may hold at most five unpaid bookings (`429 TOO_MANY_PENDING_BOOKINGS`), and booking writes are limited to ten a minute per user (`429 RATE_LIMIT_EXCEEDED` with `Retry-After`).
-- Pay Now, Pay All and cancel first expire the booking's previous Checkout Session, so only the newest link can be paid. If that session was already paid they answer `409 PAYMENT_IN_PROGRESS` and the webhook settles the booking.
-
-## Payments that cannot be honoured
-
-The webhook confirms a booking only when the session's `payment_status` is `paid`. If a paid session covers a booking that was cancelled, already paid by another session, or whose seat was sold after the hold ran out, that part of the payment is refunded automatically and logged as `payment-unfulfilled` and `payment-refunded`. Search the logs for those events when reconciling.
-
-## Safe Vercel diagnosis
-
-Open the server project in Vercel, select the failed function invocation, and inspect the structured entry beginning with `[Stripe session failed]`, `[Pay-now Stripe session failed]`, or `[Pay-all Stripe session failed]`. These logs contain booking IDs, amount, config-presence booleans, origin, Stripe error type/code/status/request ID, and message. They never contain Stripe, Redis, Clerk, MongoDB, token, or cookie secrets.
-
-After changing environment variables, redeploy and verify `/api/health` before attempting a disposable test booking.
-
-## Local checks
+From `server/`, run the read-only report first.
 
 ```powershell
-cd server
-npm test
-npm run server
-
-cd ../client
-npm run dev
+npm run migrate:seat-aliases
 ```
 
-Use a Stripe test key and test card only. The MongoDB integration concurrency test remains opt-in through `ALLOW_INTEGRATION_TESTS=true` and a disposable `TEST_MONGODB_URI`.
+Inspect skipped shows and resolve conflicting claims manually. To apply the migration, run the following commands in order.
+
+```powershell
+npm run migrate:seat-aliases -- --apply
+npm run migrate:seat-aliases
+```
+
+Each show is migrated in its own transaction, covering bookings, reservations and occupied seat keys. Skipped shows are reported by ID and produce a nonzero exit. Completed shows remain committed. After all conflicts are resolved, a final dry run should report zero changed documents and zero skipped shows.
+
+## Production checks
+
+Set `CLIENT_URL` to the canonical frontend origin, configure `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` and `REDIS_URL` on the server, and keep private credentials out of all client variables. The default `SEAT_HOLD_TTL_SECONDS` of 1860 allows one minute beyond Stripe's checkout minimum. A renewal must fit within `MAX_SEAT_HOLD_SECONDS` counted from creation, default 7200.
+
+```powershell
+Invoke-RestMethod https://<server-domain>/api/health/ready
+```
+
+Check `dependencies.stripe.configured` and `dependencies.clientUrl.configured`. Configuration flags only indicate that settings are present. Use a disposable booking and a Stripe test card to check the provider connection in staging. Local HTTP integration tests use mocked Stripe and Clerk clients with isolated MongoDB and optional Redis.
+
+For a failed checkout in Vercel, inspect the function invocation for `[Stripe session failed]`, `[Pay-now Stripe session failed]` or `[Pay-all Stripe session failed]`. The diagnostics include booking IDs, amount, configuration flags and Stripe error identifiers. Raw provider messages and redirect origins are omitted.
