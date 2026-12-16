@@ -39,7 +39,7 @@ jobs:
           fetch-depth: 0
       # Scans only the commits of this push or PR. The .env files already in
       # history are handled by rotating those keys, not by failing every run.
-      - uses: gitleaks/gitleaks-action@v2
+      - uses: gitleaks/gitleaks-action@v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
